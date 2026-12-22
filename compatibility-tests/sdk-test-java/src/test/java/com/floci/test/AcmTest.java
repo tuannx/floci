@@ -8,12 +8,21 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.api.parallel.Isolated;
 import software.amazon.awssdk.core.SdkBytes;
+import software.amazon.awssdk.core.retry.backoff.FixedDelayBackoffStrategy;
+import software.amazon.awssdk.core.waiters.WaiterResponse;
 import software.amazon.awssdk.services.acm.AcmClient;
 import software.amazon.awssdk.services.acm.model.*;
+import software.amazon.awssdk.services.acm.model.Tag;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -21,6 +30,7 @@ import static org.assertj.core.api.Assertions.*;
 
 @DisplayName("ACM Certificate Manager")
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+@Isolated
 class AcmTest {
 
     private static AcmClient acm;
@@ -58,7 +68,7 @@ class AcmTest {
     // ============================================
     // Helper: generate a self-signed certificate using openssl
     // ============================================
-    private static byte[][] generateSelfSignedCert() throws Exception {
+    static byte[][] generateSelfSignedCert() throws Exception {
         Path keyFile = Files.createTempFile("test-key", ".pem");
         Path certFile = Files.createTempFile("test-cert", ".pem");
         try {
@@ -99,7 +109,7 @@ class AcmTest {
         arnsToCleanup.add(requestedCertArn);
 
         assertThat(requestedCertArn).isNotNull();
-        assertThat(requestedCertArn).matches("arn:aws:acm:.*:.*:certificate/.*");
+        assertThat(requestedCertArn).matches("arn:" + TestFixtures.partition() + ":acm:.*:.*:certificate/.*");
     }
 
     @Test
@@ -117,9 +127,29 @@ class AcmTest {
     }
 
     @Test
+    @Order(2)
+    @DisplayName("CertificateValidated waiter completes for an issued certificate")
+    void testCertificateValidatedWaiterCompletes() {
+        Assumptions.assumeTrue(requestedCertArn != null, "RequestCertificate must succeed first");
+        Assumptions.assumeFalse(TestFixtures.isRealAws(), "real ACM waits for DNS validation");
+
+        // The waiter polls DomainValidationOptions[].ValidationStatus, as the CDK
+        // DnsValidatedCertificate handler does, and never returns while any domain is pending.
+        WaiterResponse<DescribeCertificateResponse> waited = acm.waiter().waitUntilCertificateValidated(
+                b -> b.certificateArn(requestedCertArn),
+                o -> o.maxAttempts(3).backoffStrategy(FixedDelayBackoffStrategy.create(Duration.ofSeconds(1))));
+
+        CertificateDetail detail = waited.matched().response().orElseThrow().certificate();
+        assertThat(detail.status()).isEqualTo(CertificateStatus.ISSUED);
+        assertThat(detail.domainValidationOptions()).isNotEmpty();
+        assertThat(detail.domainValidationOptions())
+                .allSatisfy(v -> assertThat(v.validationStatus()).isEqualTo(DomainStatus.SUCCESS));
+    }
+
+    @Test
     @Order(3)
-    @DisplayName("Get a certificate")
-    void testGetCertificate() {
+    @DisplayName("Get a certificate whose chain validates it")
+    void testGetCertificate() throws Exception {
         Assumptions.assumeTrue(requestedCertArn != null, "RequestCertificate must succeed first");
 
         GetCertificateResponse response = acm.getCertificate(b -> b
@@ -127,6 +157,20 @@ class AcmTest {
 
         assertThat(response.certificate()).isNotNull();
         assertThat(response.certificate()).contains("BEGIN CERTIFICATE");
+        assertThat(response.certificateChain()).isNotNull();
+
+        // Certificate and CertificateChain form a chain of trust: the first chain entry is the
+        // issuing CA, so a client that pins the chain can validate the leaf.
+        CertificateFactory factory = CertificateFactory.getInstance("X.509");
+        X509Certificate leaf = (X509Certificate) factory.generateCertificate(
+                new ByteArrayInputStream(response.certificate().getBytes(StandardCharsets.US_ASCII)));
+        List<X509Certificate> chain = factory.generateCertificates(
+                        new ByteArrayInputStream(response.certificateChain().getBytes(StandardCharsets.US_ASCII)))
+                .stream().map(X509Certificate.class::cast).toList();
+        assertThat(chain).isNotEmpty();
+        assertThat(leaf.getIssuerX500Principal()).isEqualTo(chain.get(0).getSubjectX500Principal());
+        assertThat(leaf.getBasicConstraints()).isEqualTo(-1);
+        leaf.verify(chain.get(0).getPublicKey());
     }
 
     @Test
@@ -175,7 +219,7 @@ class AcmTest {
         arnsToCleanup.add(importedCertArn);
 
         assertThat(importedCertArn).isNotNull();
-        assertThat(importedCertArn).matches("arn:aws:acm:.*:.*:certificate/.*");
+        assertThat(importedCertArn).matches("arn:" + TestFixtures.partition() + ":acm:.*:.*:certificate/.*");
     }
 
     @Test
@@ -243,8 +287,8 @@ class AcmTest {
         acm.addTagsToCertificate(b -> b
                 .certificateArn(tagTestCertArn)
                 .tags(
-                        software.amazon.awssdk.services.acm.model.Tag.builder().key("Environment").value("test").build(),
-                        software.amazon.awssdk.services.acm.model.Tag.builder().key("Project").value("floci").build()
+                        Tag.builder().key("Environment").value("test").build(),
+                        Tag.builder().key("Project").value("floci").build()
                 ));
 
         ListTagsForCertificateResponse tagsResp = acm.listTagsForCertificate(b -> b
@@ -265,7 +309,7 @@ class AcmTest {
 
         acm.removeTagsFromCertificate(b -> b
                 .certificateArn(tagTestCertArn)
-                .tags(software.amazon.awssdk.services.acm.model.Tag.builder().key("Project").value("floci").build()));
+                .tags(Tag.builder().key("Project").value("floci").build()));
 
         ListTagsForCertificateResponse tagsResp = acm.listTagsForCertificate(b -> b
                 .certificateArn(tagTestCertArn));
@@ -289,7 +333,7 @@ class AcmTest {
                 .expiryEvents(e -> e.daysBeforeExpiry(45))
                 .idempotencyToken(TestFixtures.uniqueName()));
 
-        var response = acm.getAccountConfiguration(b -> b.build());
+        GetAccountConfigurationResponse response = acm.getAccountConfiguration(b -> b.build());
 
         assertThat(response.expiryEvents()).isNotNull();
         assertThat(response.expiryEvents().daysBeforeExpiry()).isEqualTo(45);
@@ -303,7 +347,7 @@ class AcmTest {
     @Order(40)
     @DisplayName("Describe a non-existent certificate throws exception")
     void testDescribeNonExistentCertificate() {
-        String fakeArn = "arn:aws:acm:us-east-1:000000000000:certificate/00000000-0000-0000-0000-000000000000";
+        String fakeArn = TestFixtures.arn("acm", "000000000000", "certificate/00000000-0000-0000-0000-000000000000");
 
         assertThatThrownBy(() -> acm.describeCertificate(b -> b
                 .certificateArn(fakeArn)))

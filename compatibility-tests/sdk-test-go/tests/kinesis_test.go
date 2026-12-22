@@ -20,7 +20,10 @@ func TestKinesis(t *testing.T) {
 	streamName := "go-test-stream"
 
 	t.Cleanup(func() {
-		svc.DeleteStream(ctx, &kinesis.DeleteStreamInput{StreamName: aws.String(streamName)})
+		svc.DeleteStream(ctx, &kinesis.DeleteStreamInput{
+			StreamName:              aws.String(streamName),
+			EnforceConsumerDeletion: aws.Bool(true),
+		})
 	})
 
 	t.Run("CreateStream", func(t *testing.T) {
@@ -43,11 +46,13 @@ func TestKinesis(t *testing.T) {
 	t.Run("DescribeStream", func(t *testing.T) {
 		r, err := svc.DescribeStream(ctx, &kinesis.DescribeStreamInput{StreamName: aws.String(streamName)})
 		require.NoError(t, err)
+		require.NotNil(t, r.StreamDescription)
 		assert.Equal(t, kinesistypes.StreamStatusActive, r.StreamDescription.StreamStatus)
-		if len(r.StreamDescription.Shards) > 0 {
-			shardID = aws.ToString(r.StreamDescription.Shards[0].ShardId)
-		}
+		require.NotEmpty(t, r.StreamDescription.Shards)
+		shardID = aws.ToString(r.StreamDescription.Shards[0].ShardId)
+		require.NotEmpty(t, shardID)
 		streamARN = aws.ToString(r.StreamDescription.StreamARN)
+		require.NotEmpty(t, streamARN)
 	})
 
 	t.Run("PutRecord", func(t *testing.T) {
@@ -152,7 +157,10 @@ func TestKinesis(t *testing.T) {
 	})
 
 	t.Run("DeleteStream", func(t *testing.T) {
-		_, err := svc.DeleteStream(ctx, &kinesis.DeleteStreamInput{StreamName: aws.String(streamName)})
+		_, err := svc.DeleteStream(ctx, &kinesis.DeleteStreamInput{
+			StreamName:              aws.String(streamName),
+			EnforceConsumerDeletion: aws.Bool(true),
+		})
 		require.NoError(t, err)
 	})
 }

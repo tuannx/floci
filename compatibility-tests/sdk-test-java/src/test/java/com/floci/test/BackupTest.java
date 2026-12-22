@@ -324,6 +324,22 @@ class BackupTest {
     }
 
     @Test
+    @Order(49)
+    @DisplayName("ListRecoveryPointsByBackupVault - filters by resource ARN and resource type")
+    void listRecoveryPointsByBackupVaultFilters() {
+        assertThat(backup.listRecoveryPointsByBackupVault(r -> r
+                .backupVaultName(VAULT_NAME).byResourceArn(RESOURCE_ARN)).recoveryPoints())
+                .extracting(RecoveryPointByBackupVault::recoveryPointArn).containsExactly(recoveryPointArn);
+        assertThat(backup.listRecoveryPointsByBackupVault(r -> r
+                .backupVaultName(VAULT_NAME).byResourceType("DynamoDB")).recoveryPoints()).hasSize(1);
+        assertThat(backup.listRecoveryPointsByBackupVault(r -> r
+                .backupVaultName(VAULT_NAME).byResourceType("S3")).recoveryPoints()).isEmpty();
+        assertThat(backup.listRecoveryPointsByBackupVault(r -> r
+                .backupVaultName(VAULT_NAME).byResourceArn("arn:aws:dynamodb:us-east-1:000000000000:table/other"))
+                .recoveryPoints()).isEmpty();
+    }
+
+    @Test
     @Order(52)
     @DisplayName("DescribeBackupVault - NumberOfRecoveryPoints incremented")
     void vaultCountAfterJob() {
@@ -427,6 +443,37 @@ class BackupTest {
         backup.deleteBackupVault(r -> r.backupVaultName(VAULT_NAME));
 
         assertThatThrownBy(() -> backup.describeBackupVault(r -> r.backupVaultName(VAULT_NAME)))
+                .isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    @Test
+    @Order(90)
+    @DisplayName("CreateLogicallyAirGappedBackupVault - DescribeBackupVault reports its type, state and retention")
+    void logicallyAirGappedVaultRoundTrip() {
+        String name = "compat-air-gapped-vault";
+        try {
+            CreateLogicallyAirGappedBackupVaultResponse created = backup.createLogicallyAirGappedBackupVault(r -> r
+                    .backupVaultName(name)
+                    .minRetentionDays(7L)
+                    .maxRetentionDays(30L)
+                    .backupVaultTags(Map.of("env", "compat-test")));
+            assertThat(created.backupVaultName()).isEqualTo(name);
+            assertThat(created.backupVaultArn()).endsWith(":backup-vault:" + name);
+            assertThat(created.creationDate()).isNotNull();
+            assertThat(created.vaultState()).isEqualTo(VaultState.AVAILABLE);
+
+            DescribeBackupVaultResponse described = backup.describeBackupVault(r -> r.backupVaultName(name));
+            assertThat(described.vaultType()).isEqualTo(VaultType.LOGICALLY_AIR_GAPPED_BACKUP_VAULT);
+            assertThat(described.vaultState()).isEqualTo(VaultState.AVAILABLE);
+            assertThat(described.minRetentionDays()).isEqualTo(7L);
+            assertThat(described.maxRetentionDays()).isEqualTo(30L);
+
+            assertThat(backup.listTags(r -> r.resourceArn(created.backupVaultArn())).tags())
+                    .containsEntry("env", "compat-test");
+        } finally {
+            backup.deleteBackupVault(r -> r.backupVaultName(name));
+        }
+        assertThatThrownBy(() -> backup.describeBackupVault(r -> r.backupVaultName(name)))
                 .isInstanceOf(ResourceNotFoundException.class);
     }
 }

@@ -6,6 +6,11 @@ import software.amazon.awssdk.services.pipes.model.*;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.*;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
 import static org.assertj.core.api.Assertions.*;
 
 @DisplayName("EventBridge Pipes")
@@ -13,8 +18,7 @@ import static org.assertj.core.api.Assertions.*;
 class PipesTest {
 
     private static final String ACCOUNT_ID = "000000000000";
-    private static final String REGION = "us-east-1";
-    private static final String ROLE_ARN = "arn:aws:iam::" + ACCOUNT_ID + ":role/pipe-role";
+    private static final String ROLE_ARN = TestFixtures.globalArn("iam", ACCOUNT_ID, "role/pipe-role");
 
     private static PipesClient pipes;
     private static SqsClient sqs;
@@ -25,7 +29,11 @@ class PipesTest {
     private static String tgtQueueUrl;
 
     private static String sqsArn(String queueName) {
-        return "arn:aws:sqs:" + REGION + ":" + ACCOUNT_ID + ":" + queueName;
+        return TestFixtures.arn("sqs", ACCOUNT_ID, queueName);
+    }
+
+    private static String kinesisArn(String streamName) {
+        return TestFixtures.arn("kinesis", ACCOUNT_ID, "stream/" + streamName);
     }
 
     @BeforeAll
@@ -281,7 +289,7 @@ class PipesTest {
                         .build());
             }
 
-            java.util.Set<String> foundMessages = new java.util.HashSet<>();
+            Set<String> foundMessages = new HashSet<>();
             for (int i = 0; i < 20 && foundMessages.size() < 3; i++) {
                 Thread.sleep(1000);
                 ReceiveMessageResponse recv = sqs.receiveMessage(ReceiveMessageRequest.builder()
@@ -342,6 +350,99 @@ class PipesTest {
             try { pipes.deletePipe(DeletePipeRequest.builder().name(nfPipeName).build()); } catch (Exception ignored) {}
             try { sqs.deleteQueue(DeleteQueueRequest.builder().queueUrl(nfSrcUrl).build()); } catch (Exception ignored) {}
             try { sqs.deleteQueue(DeleteQueueRequest.builder().queueUrl(nfTgtUrl).build()); } catch (Exception ignored) {}
+        }
+    }
+
+    @Test
+    @Order(14)
+    void parallelizationFactorRoundTripsOnKinesisSource() {
+        String pfPipeName = TestFixtures.uniqueName("pipe-pf");
+        String pfStream = TestFixtures.uniqueName("pipe-pf-stream");
+
+        try {
+            pipes.createPipe(CreatePipeRequest.builder()
+                    .name(pfPipeName)
+                    .source(kinesisArn(pfStream))
+                    .target(sqsArn(tgtQueue))
+                    .roleArn(ROLE_ARN)
+                    .desiredState(RequestedPipeState.STOPPED)
+                    .sourceParameters(PipeSourceParameters.builder()
+                            .kinesisStreamParameters(PipeSourceKinesisStreamParameters.builder()
+                                    .startingPosition(KinesisStreamStartPosition.TRIM_HORIZON)
+                                    .parallelizationFactor(4)
+                                    .build())
+                            .build())
+                    .build());
+
+            DescribePipeResponse response = pipes.describePipe(DescribePipeRequest.builder()
+                    .name(pfPipeName).build());
+
+            assertThat(response.sourceParameters().kinesisStreamParameters().parallelizationFactor())
+                    .isEqualTo(4);
+        } finally {
+            try { pipes.deletePipe(DeletePipeRequest.builder().name(pfPipeName).build()); } catch (Exception ignored) {}
+        }
+    }
+
+    @Test
+    @Order(15)
+    void parallelizationFactorOutOfRangeIsRejected() {
+        String pfPipeName = TestFixtures.uniqueName("pipe-pf-invalid");
+        String pfStream = TestFixtures.uniqueName("pipe-pf-invalid-stream");
+
+        assertThatThrownBy(() -> pipes.createPipe(CreatePipeRequest.builder()
+                .name(pfPipeName)
+                .source(kinesisArn(pfStream))
+                .target(sqsArn(tgtQueue))
+                .roleArn(ROLE_ARN)
+                .desiredState(RequestedPipeState.STOPPED)
+                .sourceParameters(PipeSourceParameters.builder()
+                        .kinesisStreamParameters(PipeSourceKinesisStreamParameters.builder()
+                                .startingPosition(KinesisStreamStartPosition.TRIM_HORIZON)
+                                .parallelizationFactor(11)
+                                .build())
+                        .build())
+                .build()))
+                .isInstanceOf(ValidationException.class);
+
+        assertThatThrownBy(() -> pipes.describePipe(DescribePipeRequest.builder()
+                .name(pfPipeName).build()))
+                .isInstanceOf(NotFoundException.class);
+    }
+    @Test
+    @Order(16)
+    @DisplayName("ListPipes pages by Limit and NextToken")
+    void listPipesPagesByLimit() {
+        String prefix = TestFixtures.uniqueName("pg");
+        List<String> names = List.of(prefix + "-c", prefix + "-a", prefix + "-b");
+        try {
+            for (String name : names) {
+                pipes.createPipe(CreatePipeRequest.builder()
+                        .name(name)
+                        .source(sqsArn(srcQueue))
+                        .target(sqsArn(tgtQueue))
+                        .roleArn(ROLE_ARN)
+                        .desiredState(RequestedPipeState.STOPPED)
+                        .build());
+            }
+
+            ListPipesResponse first = pipes.listPipes(ListPipesRequest.builder()
+                    .namePrefix(prefix).limit(2).build());
+            assertThat(first.pipes()).extracting(Pipe::name).containsExactly(prefix + "-a", prefix + "-b");
+            assertThat(first.nextToken()).isNotNull();
+
+            List<String> paged = new ArrayList<>();
+            pipes.listPipesPaginator(ListPipesRequest.builder().namePrefix(prefix).limit(2).build())
+                    .pipes().forEach(p -> paged.add(p.name()));
+            assertThat(paged).containsExactly(prefix + "-a", prefix + "-b", prefix + "-c");
+        } finally {
+            for (String name : names) {
+                try {
+                    pipes.deletePipe(DeletePipeRequest.builder().name(name).build());
+                } catch (NotFoundException ignored) {
+                    // never created
+                }
+            }
         }
     }
 }

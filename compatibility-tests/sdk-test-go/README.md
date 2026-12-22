@@ -14,6 +14,7 @@ Compatibility tests for [Floci](https://github.com/hectorvent/floci) using the *
 | `s3-notifications` | S3 → SQS event notifications                            |
 | `dynamodb`         | Tables, CRUD, batch, TTL, tags                          |
 | `lambda`           | Create/invoke/update/delete functions                   |
+| `lambda-web`       | Web functions, revisions, endpoints, waiters, tags, resource policy |
 | `iam`              | Users, roles, policies, access keys                     |
 | `sts`              | GetCallerIdentity, AssumeRole, GetSessionToken          |
 | `secretsmanager`   | Create/get/put/list/delete secrets, versioning, tags    |
@@ -24,16 +25,16 @@ Compatibility tests for [Floci](https://github.com/hectorvent/floci) using the *
 
 ## Requirements
 
-- Go 1.24+
+- Go 1.25+
 
 ## Running
 
 ```bash
 # All groups
-gotestsum --junitfile test-results.xml ./tests/...
+gotestsum --junitfile test-results.xml ./tests/... ./internal/testutil/...
 
 # Specific tests
-go test ./tests/ -run TestSsm
+go test ./tests/... ./internal/testutil/... -run TestSsm
 
 # Via just (from compatibility-tests/)
 just test-go

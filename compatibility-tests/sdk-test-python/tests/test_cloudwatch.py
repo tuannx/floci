@@ -157,6 +157,41 @@ class TestCloudWatchMetrics:
         assert dp["Maximum"] == 40.0
         assert dp["Average"] == 30.0  # sum / sampleCount
 
+    def test_put_metric_data_compressed_batch(self, cloudwatch_client, unique_name):
+        """Test a PutMetricData body past 10 KiB, which botocore sends gzip-compressed."""
+        namespace = f"TestApp/CompressedBatch/{unique_name}"
+        now = datetime.datetime.now(datetime.timezone.utc)
+        metric_data = [
+            {
+                "MetricName": "BatchRequests",
+                "Value": 1.0,
+                "Unit": "Count",
+                "Timestamp": now,
+                "Dimensions": [{"Name": "Host", "Value": f"host-{i:03d}-" + "x" * 60}],
+            }
+            for i in range(100)
+        ]
+        names = ("Content-Encoding", "Content-Type")
+        sent = []
+
+        def record_headers(request, **kwargs):
+            sent.append({name: request.headers.get(name) for name in names})
+
+        event = "before-send.cloudwatch.PutMetricData"
+        cloudwatch_client.meta.events.register(event, record_headers)
+        try:
+            cloudwatch_client.put_metric_data(Namespace=namespace, MetricData=metric_data)
+        finally:
+            cloudwatch_client.meta.events.unregister(event, record_headers)
+
+        assert len(sent) == 1
+        headers = {name: v.decode() if isinstance(v, bytes) else v for name, v in sent[0].items()}
+        assert headers["Content-Encoding"] == "gzip"
+        # JSON 1.0 is the path this covers; a CBOR request would reach a decoder that predates it.
+        assert headers["Content-Type"] == "application/x-amz-json-1.0"
+        response = cloudwatch_client.list_metrics(Namespace=namespace, MetricName="BatchRequests")
+        assert len(response["Metrics"]) == 100
+
 
 class TestCloudWatchAlarms:
     """Test CloudWatch alarm operations."""
@@ -203,6 +238,8 @@ class TestCloudWatchAlarms:
 
             alarm = next(a for a in alarms if a["AlarmName"] == alarm_name)
             assert alarm["StateValue"] == "INSUFFICIENT_DATA"
+            assert response["CompositeAlarms"] == []
+            assert response["LogAlarms"] == []
         finally:
             cloudwatch_client.delete_alarms(AlarmNames=[alarm_name])
 
@@ -252,3 +289,30 @@ class TestCloudWatchAlarms:
 
         response = cloudwatch_client.describe_alarms(AlarmNames=[alarm_name])
         assert len(response["MetricAlarms"]) == 0
+
+
+class TestCloudWatchMetricStreams:
+    """Test StartMetricStreams and StopMetricStreams name handling."""
+
+    def test_start_stop_skip_unknown_names_and_accept_empty_list(
+        self, cloudwatch_client, unique_name
+    ):
+        """Unknown names are skipped, an empty list is a no-op, a real stream changes state."""
+        name = f"pytest-stream-{unique_name}"
+        cloudwatch_client.put_metric_stream(
+            Name=name,
+            FirehoseArn="arn:aws:firehose:us-east-1:000000000000:deliverystream/metrics",
+            RoleArn="arn:aws:iam::000000000000:role/metric-stream-role",
+            OutputFormat="json",
+        )
+        try:
+            cloudwatch_client.stop_metric_streams(Names=[name, f"missing-{unique_name}"])
+            assert cloudwatch_client.get_metric_stream(Name=name)["State"] == "stopped"
+
+            cloudwatch_client.start_metric_streams(Names=[])
+            assert cloudwatch_client.get_metric_stream(Name=name)["State"] == "stopped"
+
+            cloudwatch_client.start_metric_streams(Names=[f"missing-{unique_name}", name])
+            assert cloudwatch_client.get_metric_stream(Name=name)["State"] == "running"
+        finally:
+            cloudwatch_client.delete_metric_stream(Name=name)

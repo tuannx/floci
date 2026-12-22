@@ -390,4 +390,74 @@ class SqsTest {
         queueUrl = null;
         dlqUrl = null;
     }
+
+    @Test
+    @Order(22)
+    void listQueuesPaginatorVisitsEveryQueueOnce() {
+        List<String> created = new ArrayList<>();
+        try {
+            for (String suffix : List.of("a", "b", "c")) {
+                created.add(sqs.createQueue(CreateQueueRequest.builder()
+                        .queueName("sdk-list-paging-" + suffix)
+                        .build()).queueUrl());
+            }
+
+            List<ListQueuesResponse> pages = new ArrayList<>();
+            sqs.listQueuesPaginator(ListQueuesRequest.builder()
+                    .queueNamePrefix("sdk-list-paging-")
+                    .maxResults(1)
+                    .build()).forEach(pages::add);
+
+            assertThat(pages).hasSize(3);
+            assertThat(pages).allSatisfy(p -> assertThat(p.queueUrls()).hasSize(1));
+            assertThat(pages.get(2).nextToken()).isNull();
+            assertThat(pages.stream().flatMap(p -> p.queueUrls().stream()).toList())
+                    .containsExactlyElementsOf(created);
+
+            assertThatThrownBy(() -> sqs.listQueues(ListQueuesRequest.builder().maxResults(1001).build()))
+                    .isInstanceOf(SqsException.class)
+                    .satisfies(e -> assertThat(((SqsException) e).awsErrorDetails().errorCode())
+                            .isEqualTo("InvalidParameterValue"));
+        } finally {
+            for (String url : created) {
+                try {
+                    sqs.deleteQueue(DeleteQueueRequest.builder().queueUrl(url).build());
+                } catch (QueueDoesNotExistException ignored) {
+                    // Already gone, which is the state cleanup wants; any other failure propagates.
+                }
+            }
+        }
+    }
+
+    @Test
+    @Order(23)
+    @DisplayName("Queue timeout attributes outside the AWS range are refused")
+    void timeoutAttributesOutsideAwsRangeAreRefused() {
+        String name = "sdk-timeout-range-" + System.nanoTime();
+        String url = sqs.createQueue(CreateQueueRequest.builder().queueName(name).build()).queueUrl();
+        try {
+            Map<String, QueueAttributeName> names = Map.of(
+                    "VisibilityTimeout", QueueAttributeName.VISIBILITY_TIMEOUT,
+                    "ReceiveMessageWaitTimeSeconds", QueueAttributeName.RECEIVE_MESSAGE_WAIT_TIME_SECONDS);
+            Map<String, String> invalid = Map.of("VisibilityTimeout", "43201", "ReceiveMessageWaitTimeSeconds", "21");
+            for (Map.Entry<String, String> entry : invalid.entrySet()) {
+                assertThatThrownBy(() -> sqs.setQueueAttributes(SetQueueAttributesRequest.builder()
+                        .queueUrl(url).attributes(Map.of(names.get(entry.getKey()), entry.getValue())).build()))
+                        .isInstanceOfSatisfying(SqsException.class, e -> {
+                            assertThat(e.awsErrorDetails().errorCode()).isEqualTo("InvalidAttributeValue");
+                            assertThat(e.awsErrorDetails().errorMessage())
+                                    .isEqualTo("Invalid value for the parameter " + entry.getKey() + ".");
+                        });
+            }
+            sqs.setQueueAttributes(SetQueueAttributesRequest.builder().queueUrl(url)
+                    .attributes(Map.of(QueueAttributeName.VISIBILITY_TIMEOUT, "43200",
+                            QueueAttributeName.RECEIVE_MESSAGE_WAIT_TIME_SECONDS, "20")).build());
+            assertThatThrownBy(() -> sqs.createQueue(CreateQueueRequest.builder().queueName(name + "-bad")
+                    .attributes(Map.of(QueueAttributeName.VISIBILITY_TIMEOUT, "abc")).build()))
+                    .isInstanceOfSatisfying(SqsException.class, e ->
+                            assertThat(e.awsErrorDetails().errorCode()).isEqualTo("InvalidAttributeValue"));
+        } finally {
+            sqs.deleteQueue(DeleteQueueRequest.builder().queueUrl(url).build());
+        }
+    }
 }

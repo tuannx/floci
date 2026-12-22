@@ -159,20 +159,26 @@ class LambdaConcurrencyTest {
 
     @Test
     @Order(10)
-    void invoke_whenReservedZero_throwsTooManyRequests() {
+    void invoke_whenReservedZero_throttlesSyncAndAcceptsEvent() {
         lambda.putFunctionConcurrency(PutFunctionConcurrencyRequest.builder()
                 .functionName(FUNCTION_NAME)
                 .reservedConcurrentExecutions(0)
                 .build());
 
-        // Event-type invoke still goes through the concurrency gate; reserved=0
-        // should throttle every request regardless of invocation type.
         assertThatThrownBy(() -> lambda.invoke(InvokeRequest.builder()
                 .functionName(FUNCTION_NAME)
-                .invocationType(InvocationType.EVENT)
+                .invocationType(InvocationType.REQUEST_RESPONSE)
                 .payload(SdkBytes.fromUtf8String("{}"))
                 .build()))
                 .isInstanceOf(TooManyRequestsException.class);
+
+        // AWS accepts the event and sends it to the failure destination without an attempt.
+        InvokeResponse response = lambda.invoke(InvokeRequest.builder()
+                .functionName(FUNCTION_NAME)
+                .invocationType(InvocationType.EVENT)
+                .payload(SdkBytes.fromUtf8String("{}"))
+                .build());
+        assertThat(response.statusCode()).isEqualTo(202);
 
         // Clear so teardown and other tests are not affected
         lambda.deleteFunctionConcurrency(DeleteFunctionConcurrencyRequest.builder()
@@ -203,14 +209,9 @@ class LambdaConcurrencyTest {
     @Test
     @Order(12)
     void invoke_withVersionQualifier_stillHonorsReservedOnLatest() {
-        // Regression guard: if a future change adds Qualifier routing that
-        // resolves to a published version snapshot, the snapshot currently
-        // has reservedConcurrentExecutions=null and would silently bypass a
-        // reserved=0 on $LATEST. Today Floci ignores the qualifier and
-        // routes the invoke to $LATEST, so reserved=0 must still throttle.
-        // Keeping this test green after a qualifier-routing change will
-        // require copying the reservation onto the snapshot (or keying the
-        // limiter off the base ARN).
+        // Reserved concurrency is function-wide: Qualifier routes the invoke to
+        // the published version, whose snapshot carries no reservation, and the
+        // function's reserved=0 must still throttle it.
         lambda.publishVersion(PublishVersionRequest.builder()
                 .functionName(FUNCTION_NAME).build());
         lambda.putFunctionConcurrency(PutFunctionConcurrencyRequest.builder()
@@ -221,7 +222,7 @@ class LambdaConcurrencyTest {
         assertThatThrownBy(() -> lambda.invoke(InvokeRequest.builder()
                 .functionName(FUNCTION_NAME)
                 .qualifier("1")
-                .invocationType(InvocationType.EVENT)
+                .invocationType(InvocationType.REQUEST_RESPONSE)
                 .payload(SdkBytes.fromUtf8String("{}"))
                 .build()))
                 .isInstanceOf(TooManyRequestsException.class);

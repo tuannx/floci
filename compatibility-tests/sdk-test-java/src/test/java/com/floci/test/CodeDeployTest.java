@@ -11,8 +11,8 @@ import software.amazon.awssdk.services.codedeploy.CodeDeployClient;
 import software.amazon.awssdk.services.codedeploy.model.AppSpecContent;
 import software.amazon.awssdk.services.codedeploy.model.BatchGetApplicationsResponse;
 import software.amazon.awssdk.services.codedeploy.model.BatchGetDeploymentGroupsResponse;
-import software.amazon.awssdk.services.codedeploy.model.BatchGetDeploymentsResponse;
 import software.amazon.awssdk.services.codedeploy.model.BatchGetDeploymentTargetsResponse;
+import software.amazon.awssdk.services.codedeploy.model.BatchGetDeploymentsResponse;
 import software.amazon.awssdk.services.codedeploy.model.ComputePlatform;
 import software.amazon.awssdk.services.codedeploy.model.CreateApplicationResponse;
 import software.amazon.awssdk.services.codedeploy.model.CreateDeploymentConfigResponse;
@@ -23,9 +23,11 @@ import software.amazon.awssdk.services.codedeploy.model.DeploymentReadyAction;
 import software.amazon.awssdk.services.codedeploy.model.DeploymentStatus;
 import software.amazon.awssdk.services.codedeploy.model.DeploymentStyle;
 import software.amazon.awssdk.services.codedeploy.model.DeploymentType;
+import software.amazon.awssdk.services.codedeploy.model.GetApplicationResponse;
 import software.amazon.awssdk.services.codedeploy.model.GetDeploymentConfigResponse;
 import software.amazon.awssdk.services.codedeploy.model.GetDeploymentGroupResponse;
 import software.amazon.awssdk.services.codedeploy.model.GetDeploymentResponse;
+import software.amazon.awssdk.services.codedeploy.model.InvalidOperationException;
 import software.amazon.awssdk.services.codedeploy.model.ListApplicationsResponse;
 import software.amazon.awssdk.services.codedeploy.model.ListDeploymentConfigsResponse;
 import software.amazon.awssdk.services.codedeploy.model.ListDeploymentGroupsResponse;
@@ -62,7 +64,7 @@ class CodeDeployTest {
 
     static final String DEPLOY_FUNCTION = "cd-deploy-fn";
     static final String DEPLOY_ALIAS = "live";
-    static final String ROLE = "arn:aws:iam::000000000000:role/lambda-role";
+    static final String ROLE = TestFixtures.globalArn("iam", "000000000000", "role/lambda-role");
     static String deploymentId;
     static String v1;
     static String v2;
@@ -132,7 +134,7 @@ class CodeDeployTest {
     @Test
     @Order(5)
     void getApplication() {
-        var resp = codedeploy.getApplication(r -> r.applicationName("sdk-lambda-app"));
+        GetApplicationResponse resp = codedeploy.getApplication(r -> r.applicationName("sdk-lambda-app"));
         assertThat(resp.application().applicationName()).isEqualTo("sdk-lambda-app");
         assertThat(resp.application().computePlatform()).isEqualTo(ComputePlatform.LAMBDA);
         assertThat(resp.application().linkedToGitHub()).isFalse();
@@ -162,7 +164,8 @@ class CodeDeployTest {
                 .applicationName("sdk-lambda-app")
                 .deploymentGroupName("sdk-lambda-dg")
                 .deploymentConfigName("CodeDeployDefault.LambdaAllAtOnce")
-                .serviceRoleArn("arn:aws:iam::000000000000:role/codedeploy-role")
+                .serviceRoleArn(TestFixtures.globalArn("iam", "000000000000", "role/codedeploy-role"))
+                .tags(Tag.builder().key("team").value("release").build())
                 .deploymentStyle(DeploymentStyle.builder()
                         .deploymentType(DeploymentType.BLUE_GREEN)
                         .deploymentOption(DeploymentOption.WITH_TRAFFIC_CONTROL)
@@ -170,6 +173,9 @@ class CodeDeployTest {
 
         assertThat(resp.deploymentGroupId()).isNotBlank();
         dgId = resp.deploymentGroupId();
+        String arn = TestFixtures.arn("codedeploy", "000000000000", "deploymentgroup:sdk-lambda-app/sdk-lambda-dg");
+        ListTagsForResourceResponse tags = codedeploy.listTagsForResource(r -> r.resourceArn(arn));
+        assertThat(tags.tags()).contains(Tag.builder().key("team").value("release").build());
     }
 
     @Test
@@ -235,7 +241,7 @@ class CodeDeployTest {
     @Test
     @Order(14)
     void tagAndListTags() {
-        String arn = "arn:aws:codedeploy:us-east-1:000000000000:application:sdk-lambda-app";
+        String arn = TestFixtures.arn("codedeploy", "000000000000", "application:sdk-lambda-app");
         codedeploy.tagResource(r -> r
                 .resourceArn(arn)
                 .tags(Tag.builder().key("team").value("platform").build(),
@@ -249,7 +255,7 @@ class CodeDeployTest {
     @Test
     @Order(15)
     void untagResource() {
-        String arn = "arn:aws:codedeploy:us-east-1:000000000000:application:sdk-lambda-app";
+        String arn = TestFixtures.arn("codedeploy", "000000000000", "application:sdk-lambda-app");
         codedeploy.untagResource(r -> r.resourceArn(arn).tagKeys("project"));
 
         ListTagsForResourceResponse resp = codedeploy.listTagsForResource(r -> r.resourceArn(arn));
@@ -262,7 +268,7 @@ class CodeDeployTest {
     void cannotDeleteBuiltInConfig() {
         assertThatThrownBy(() ->
                 codedeploy.deleteDeploymentConfig(r -> r.deploymentConfigName("CodeDeployDefault.AllAtOnce")))
-                .isInstanceOf(software.amazon.awssdk.services.codedeploy.model.InvalidDeploymentConfigNameException.class);
+                .isInstanceOf(InvalidOperationException.class);
     }
 
     @Test
@@ -300,6 +306,14 @@ class CodeDeployTest {
         v1 = pv1.version();
         assertThat(v1).isNotBlank();
 
+        // A second version needs a real change behind it. AWS does not publish a version when the
+        // code and configuration have not moved since the last one, so two publishes in a row
+        // return the same version. A blue/green deployment shifts between two different builds
+        // anyway, so deploy one here rather than publishing the same bytes twice.
+        lambda.updateFunctionCode(r -> r
+                .functionName(DEPLOY_FUNCTION)
+                .zipFile(SdkBytes.fromByteArray(LambdaUtils.handlerZip())));
+
         PublishVersionResponse pv2 = lambda.publishVersion(r -> r.functionName(DEPLOY_FUNCTION));
         v2 = pv2.version();
         assertThat(v2).isNotBlank().isNotEqualTo(v1);
@@ -322,7 +336,7 @@ class CodeDeployTest {
                 .applicationName("cd-lambda-app")
                 .deploymentGroupName("cd-lambda-dg")
                 .deploymentConfigName("CodeDeployDefault.LambdaAllAtOnce")
-                .serviceRoleArn("arn:aws:iam::000000000000:role/codedeploy-role"));
+                .serviceRoleArn(TestFixtures.globalArn("iam", "000000000000", "role/codedeploy-role")));
     }
 
     @Test

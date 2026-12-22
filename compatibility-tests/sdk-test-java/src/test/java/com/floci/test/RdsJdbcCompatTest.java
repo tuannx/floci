@@ -2,12 +2,11 @@ package com.floci.test;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
-import org.junit.jupiter.api.MethodOrderer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
@@ -15,9 +14,9 @@ import software.amazon.awssdk.services.rds.RdsClient;
 import software.amazon.awssdk.services.rds.model.CreateDbInstanceRequest;
 import software.amazon.awssdk.services.rds.model.CreateDbInstanceResponse;
 import software.amazon.awssdk.services.rds.model.DBInstance;
+import software.amazon.awssdk.services.rds.model.DbInstanceNotFoundException;
 import software.amazon.awssdk.services.rds.model.DeleteDbInstanceRequest;
 import software.amazon.awssdk.services.rds.model.DescribeDbInstancesRequest;
-import software.amazon.awssdk.services.rds.model.DescribeDbInstancesResponse;
 import software.amazon.awssdk.services.rds.model.GenerateAuthenticationTokenRequest;
 import software.amazon.awssdk.services.rds.model.ModifyDbInstanceRequest;
 
@@ -26,8 +25,6 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.Properties;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -39,8 +36,9 @@ class RdsJdbcCompatTest {
 
     private static final StaticCredentialsProvider CREDENTIALS =
             StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test"));
-    private static final Region REGION = Region.US_EAST_1;
+    private static final Region REGION = TestFixtures.region();
     private static final String USERNAME = "admin";
+    private static final String IAM_USERNAME = "iam_user";
     private static final String PASSWORD = "secret123";
     private static final String DATABASE = "app";
     private static final int PROXY_PORT_MIN = 7000;
@@ -96,6 +94,7 @@ class RdsJdbcCompatTest {
         Connection connection = awaitPostgresConnection(USERNAME, PASSWORD);
         try {
             assertThat(selectOne(connection)).isEqualTo(1);
+            createIamRole(connection);
         } finally {
             connection.close();
         }
@@ -107,15 +106,26 @@ class RdsJdbcCompatTest {
     void connectWithIamAuthToken() throws Exception {
         assumeInstanceCreated();
 
+        String ungrantedToken = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
+                .hostname(TestFixtures.proxyHost()).port(proxyPort).username(USERNAME).region(REGION)
+                .credentialsProvider(CREDENTIALS).build());
+        assertThatThrownBy(() -> openPostgresConnection(USERNAME, ungrantedToken))
+                .isInstanceOf(SQLException.class).hasMessageContaining("password authentication failed");
+
+        assertThatThrownBy(() -> openPostgresConnection(IAM_USERNAME, PASSWORD))
+                .isInstanceOfSatisfying(SQLException.class,
+                        exception -> assertThat(exception.getSQLState()).isEqualTo("28000"))
+                .hasMessageContaining("PAM authentication failed for user \"" + IAM_USERNAME + "\"");
+
         String token = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
                 .hostname(TestFixtures.proxyHost())
                 .port(proxyPort)
-                .username(USERNAME)
+                .username(IAM_USERNAME)
                 .region(REGION)
                 .credentialsProvider(CREDENTIALS)
                 .build());
 
-        Connection connection = awaitPostgresConnection(USERNAME, token);
+        Connection connection = awaitPostgresConnection(IAM_USERNAME, token);
         try {
             assertThat(selectOne(connection)).isEqualTo(1);
         } finally {
@@ -132,7 +142,7 @@ class RdsJdbcCompatTest {
         String token = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
                 .hostname(TestFixtures.proxyHost())
                 .port(proxyPort)
-                .username(USERNAME)
+                .username(IAM_USERNAME)
                 .region(REGION)
                 .credentialsProvider(CREDENTIALS)
                 .build());
@@ -140,15 +150,67 @@ class RdsJdbcCompatTest {
         String tamperedToken = token.substring(0, token.length() - 1)
                 + (token.endsWith("a") ? "b" : "a");
 
-        assertThatThrownBy(() -> openPostgresConnection(USERNAME, tamperedToken))
+        assertThatThrownBy(() -> openPostgresConnection(IAM_USERNAME, tamperedToken))
                 .isInstanceOf(SQLException.class)
                 .hasMessageContaining("password authentication failed");
     }
 
     @Test
     @Order(4)
+    @DisplayName("IAM auth token generated for another host is rejected")
+    void rejectsIamAuthTokenGeneratedForAnotherHost() {
+        assumeInstanceCreated();
+
+        // Correctly signed, unexpired, same user: only the endpoint differs, as when a token
+        // minted for one instance is replayed against another.
+        String token = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
+                .hostname("other-instance.example.local")
+                .port(proxyPort)
+                .username(IAM_USERNAME)
+                .region(REGION)
+                .credentialsProvider(CREDENTIALS)
+                .build());
+
+        assertThatThrownBy(() -> openPostgresConnection(IAM_USERNAME, token))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("password authentication failed");
+    }
+
+    @Test
+    @Order(5)
+    @DisplayName("Logical replication connection with IAM auth token")
+    void logicalReplicationConnectionWithIamAuthToken() throws Exception {
+        assumeInstanceCreated();
+
+        try (Connection admin = openPostgresConnection(USERNAME, PASSWORD);
+             Statement statement = admin.createStatement()) {
+            statement.execute("GRANT rds_replication TO " + IAM_USERNAME);
+        }
+
+        String token = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
+                .hostname(TestFixtures.proxyHost())
+                .port(proxyPort)
+                .username(IAM_USERNAME)
+                .region(REGION)
+                .credentialsProvider(CREDENTIALS)
+                .build());
+        Properties properties = postgresProperties(IAM_USERNAME, token);
+        properties.setProperty("replication", "database");
+        properties.setProperty("assumeMinServerVersion", "10");
+        properties.setProperty("preferQueryMode", "simple");
+
+        try (Connection connection = DriverManager.getConnection(postgresUrl(proxyPort), properties);
+             Statement statement = connection.createStatement();
+             ResultSet resultSet = statement.executeQuery("IDENTIFY_SYSTEM")) {
+            assertThat(resultSet.next()).isTrue();
+            assertThat(resultSet.getString("dbname")).isEqualTo(DATABASE);
+        }
+    }
+
+    @Test
+    @Order(6)
     @DisplayName("IAM auth rejected on instance created without IAM")
-    void iamAuthRejectedWhenDisabledAtCreate() {
+    void iamAuthRejectedWhenDisabledAtCreate() throws Exception {
         assumeInstanceCreated();
 
         // Create a separate instance with IAM disabled
@@ -166,11 +228,14 @@ class RdsJdbcCompatTest {
                     .build());
 
             Integer noIamPort = response.dbInstance().endpoint().port();
+            try (Connection admin = awaitPostgresConnection(USERNAME, PASSWORD, noIamPort)) {
+                createIamRole(admin);
+            }
 
             String token = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
                     .hostname(TestFixtures.proxyHost())
                     .port(noIamPort)
-                    .username(USERNAME)
+                    .username(IAM_USERNAME)
                     .region(REGION)
                     .credentialsProvider(CREDENTIALS)
                     .build());
@@ -178,7 +243,7 @@ class RdsJdbcCompatTest {
             // Non-IAM instance rejects IAM tokens. The rejection may happen at the
             // PostgreSQL auth layer ("password authentication failed") or at the TCP
             // level if the proxy doesn't forward non-IAM connections ("connection attempt failed").
-            assertThatThrownBy(() -> openPostgresConnection(USERNAME, token, noIamPort))
+            assertThatThrownBy(() -> openPostgresConnection(IAM_USERNAME, token, noIamPort))
                     .isInstanceOf(SQLException.class);
         } finally {
             try {
@@ -191,15 +256,10 @@ class RdsJdbcCompatTest {
         }
     }
 
-    @Disabled("modifyDbInstance does not propagate iamEnabled to running proxy (RdsAuthProxy.iamEnabled is final)")
     @Test
-    @Order(5)
-    @DisplayName("Enable IAM via modify on instance created without IAM")
-    void enableIamViaModifyAndConnect() throws Exception {
-        // This test documents the expected toggle behavior: create without IAM,
-        // verify rejection, enable via modify, verify acceptance. Currently blocked
-        // because RdsAuthProxy captures iamEnabled at startup and ModifyDBInstance
-        // does not restart the proxy.
+    @Order(7)
+    @DisplayName("Toggle IAM via modify on a running instance")
+    void toggleIamViaModifyOnRunningInstance() throws Exception {
         assumeInstanceCreated();
 
         String toggleId = TestFixtures.uniqueName("rds-toggle");
@@ -217,39 +277,61 @@ class RdsJdbcCompatTest {
 
             Integer togglePort = response.dbInstance().endpoint().port();
 
+            try (Connection admin = awaitPostgresConnection(USERNAME, PASSWORD, togglePort)) {
+                createIamRole(admin);
+            }
+
             // Should reject IAM when disabled
             String token1 = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
                     .hostname(TestFixtures.proxyHost())
                     .port(togglePort)
-                    .username(USERNAME)
+                    .username(IAM_USERNAME)
                     .region(REGION)
                     .credentialsProvider(CREDENTIALS)
                     .build());
 
-            assertThatThrownBy(() -> openPostgresConnection(USERNAME, token1, togglePort))
+            assertThatThrownBy(() -> openPostgresConnection(IAM_USERNAME, token1, togglePort))
                     .isInstanceOf(SQLException.class);
 
             // Enable IAM via modify
             rds.modifyDBInstance(ModifyDbInstanceRequest.builder()
                     .dbInstanceIdentifier(toggleId)
                     .enableIAMDatabaseAuthentication(true)
+                    .applyImmediately(true)
                     .build());
 
             // Should accept IAM after enable
             String token2 = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
                     .hostname(TestFixtures.proxyHost())
                     .port(togglePort)
-                    .username(USERNAME)
+                    .username(IAM_USERNAME)
                     .region(REGION)
                     .credentialsProvider(CREDENTIALS)
                     .build());
 
-            Connection connection = awaitPostgresConnection(USERNAME, token2, togglePort);
+            Connection connection = awaitPostgresConnection(IAM_USERNAME, token2, togglePort);
             try {
                 assertThat(selectOne(connection)).isEqualTo(1);
             } finally {
                 connection.close();
             }
+
+            rds.modifyDBInstance(ModifyDbInstanceRequest.builder()
+                    .dbInstanceIdentifier(toggleId)
+                    .enableIAMDatabaseAuthentication(false)
+                    .applyImmediately(true)
+                    .build());
+
+            String token3 = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
+                    .hostname(TestFixtures.proxyHost())
+                    .port(togglePort)
+                    .username(IAM_USERNAME)
+                    .region(REGION)
+                    .credentialsProvider(CREDENTIALS)
+                    .build());
+
+            assertThatThrownBy(() -> openPostgresConnection(IAM_USERNAME, token3, togglePort))
+                    .isInstanceOf(SQLException.class);
         } finally {
             try {
                 rds.deleteDBInstance(DeleteDbInstanceRequest.builder()
@@ -262,7 +344,7 @@ class RdsJdbcCompatTest {
     }
 
     @Test
-    @Order(6)
+    @Order(8)
     @DisplayName("Modify password keeps proxy reachable and delete releases port")
     void modifyKeepsProxyReachableAndDeleteReleasesPort() throws Exception {
         assumeInstanceCreated();
@@ -288,12 +370,12 @@ class RdsJdbcCompatTest {
         String token = rds.utilities().generateAuthenticationToken(GenerateAuthenticationTokenRequest.builder()
                 .hostname(TestFixtures.proxyHost())
                 .port(proxyPort)
-                .username(USERNAME)
+                .username(IAM_USERNAME)
                 .region(REGION)
                 .credentialsProvider(CREDENTIALS)
                 .build());
 
-        Connection iamConnection = awaitPostgresConnection(USERNAME, token);
+        Connection iamConnection = awaitPostgresConnection(IAM_USERNAME, token);
         try {
             assertThat(selectOne(iamConnection)).isEqualTo(1);
         } finally {
@@ -306,10 +388,13 @@ class RdsJdbcCompatTest {
                 .build());
         instanceCreated = false;
 
-        DescribeDbInstancesResponse afterDelete = rds.describeDBInstances(DescribeDbInstancesRequest.builder()
-                .dbInstanceIdentifier(instanceId)
-                .build());
-        assertThat(afterDelete.dbInstances()).isEmpty();
+        // Real AWS faults DBInstanceNotFound when describing a deleted instance by
+        // identifier — this is what lets the DBInstanceDeleted waiter complete.
+        String deletedId = instanceId;
+        assertThatThrownBy(() -> rds.describeDBInstances(DescribeDbInstancesRequest.builder()
+                .dbInstanceIdentifier(deletedId)
+                .build()))
+                .isInstanceOf(DbInstanceNotFoundException.class);
 
         String replacementId = TestFixtures.uniqueName("rds-pg");
         CreateDbInstanceResponse replacement = rds.createDBInstance(CreateDbInstanceRequest.builder()
@@ -341,6 +426,13 @@ class RdsJdbcCompatTest {
         }
     }
 
+    private static void createIamRole(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CREATE ROLE " + IAM_USERNAME + " LOGIN PASSWORD '" + PASSWORD + "'");
+            statement.execute("GRANT rds_iam TO " + IAM_USERNAME);
+        }
+    }
+
     private static void assumeInstanceCreated() {
         Assumptions.assumeTrue(instanceCreated && proxyPort != null,
                 "RDS JDBC tests require a created DB instance from the first step");
@@ -351,17 +443,7 @@ class RdsJdbcCompatTest {
     }
 
     private static Connection awaitPostgresConnection(String username, String password, int port) throws Exception {
-        Instant deadline = Instant.now().plus(Duration.ofSeconds(60));
-        SQLException last = null;
-        while (Instant.now().isBefore(deadline)) {
-            try {
-                return openPostgresConnection(username, password, port);
-            } catch (SQLException e) {
-                last = e;
-                Thread.sleep(1000);
-            }
-        }
-        throw last != null ? last : new SQLException("Timed out waiting for RDS proxy connection");
+        return TestFixtures.awaitJdbcConnection(postgresUrl(port), postgresProperties(username, password));
     }
 
     private static Connection openPostgresConnection(String username, String password) throws SQLException {
@@ -369,14 +451,20 @@ class RdsJdbcCompatTest {
     }
 
     private static Connection openPostgresConnection(String username, String password, int port) throws SQLException {
+        return DriverManager.getConnection(postgresUrl(port), postgresProperties(username, password));
+    }
+
+    private static String postgresUrl(int port) {
+        return "jdbc:postgresql://" + TestFixtures.proxyHost() + ":" + port + "/" + DATABASE;
+    }
+
+    private static Properties postgresProperties(String username, String password) {
         Properties properties = new Properties();
         properties.setProperty("user", username);
         properties.setProperty("password", password);
         properties.setProperty("sslmode", "disable");
         properties.setProperty("connectTimeout", "5");
-        return DriverManager.getConnection(
-                "jdbc:postgresql://" + TestFixtures.proxyHost() + ":" + port + "/" + DATABASE,
-                properties);
+        return properties;
     }
 
     private static int selectOne(Connection connection) throws SQLException {

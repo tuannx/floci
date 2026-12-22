@@ -1,9 +1,12 @@
 package com.floci.test;
 
 import org.junit.jupiter.api.*;
+import software.amazon.awssdk.core.waiters.WaiterResponse;
 import software.amazon.awssdk.services.eks.EksClient;
 import software.amazon.awssdk.services.eks.model.*;
+import software.amazon.awssdk.services.eks.waiters.EksWaiter;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -60,7 +63,7 @@ class EksTest {
     void createCluster() {
         CreateClusterResponse response = eks.createCluster(CreateClusterRequest.builder()
                 .name(clusterName)
-                .roleArn("arn:aws:iam::000000000000:role/eks-role")
+                .roleArn(TestFixtures.globalArn("iam", "000000000000", "role/eks-role"))
                 .resourcesVpcConfig(VpcConfigRequest.builder()
                         .subnetIds(List.of())
                         .securityGroupIds(List.of())
@@ -153,7 +156,7 @@ class EksTest {
     void createDuplicateClusterFails() {
         assertThatThrownBy(() -> eks.createCluster(CreateClusterRequest.builder()
                         .name(clusterName)
-                        .roleArn("arn:aws:iam::000000000000:role/eks-role")
+                        .roleArn(TestFixtures.globalArn("iam", "000000000000", "role/eks-role"))
                         .resourcesVpcConfig(VpcConfigRequest.builder().build())
                         .build()))
                 .isInstanceOf(ResourceInUseException.class);
@@ -163,6 +166,17 @@ class EksTest {
 
     private static final String NODEGROUP = "sdk-ng";
 
+    private static void awaitNodegroupActive(String name) {
+        try (EksWaiter waiter = eks.waiter()) {
+            WaiterResponse<DescribeNodegroupResponse> result = waiter.waitUntilNodegroupActive(
+                    DescribeNodegroupRequest.builder().clusterName(clusterName).nodegroupName(name).build(),
+                    TestFixtures.waiterOverride(Duration.ofMinutes(3)));
+            assertThat(result.matched().response())
+                    .withFailMessage("Nodegroup %s did not become ACTIVE: %s", name, result.matched().exception())
+                    .isPresent();
+        }
+    }
+
     @Test
     @Order(10)
     void createNodeGroup() {
@@ -170,7 +184,7 @@ class EksTest {
                 .clusterName(clusterName)
                 .nodegroupName(NODEGROUP)
                 .subnets("subnet-abc")
-                .nodeRole("arn:aws:iam::000000000000:role/eks-node-role")
+                .nodeRole(TestFixtures.globalArn("iam", "000000000000", "role/eks-node-role"))
                 .scalingConfig(NodegroupScalingConfig.builder()
                         .minSize(1).maxSize(3).desiredSize(2).build())
                 .build());
@@ -179,8 +193,9 @@ class EksTest {
         assertThat(response.nodegroup().clusterName()).isEqualTo(clusterName);
         assertThat(response.nodegroup().nodegroupArn())
                 .contains("nodegroup/" + clusterName + "/" + NODEGROUP);
-        assertThat(response.nodegroup().status()).isEqualTo(NodegroupStatus.ACTIVE);
+        assertThat(response.nodegroup().status()).isIn(NodegroupStatus.CREATING, NodegroupStatus.ACTIVE);
         assertThat(response.nodegroup().scalingConfig().desiredSize()).isEqualTo(2);
+        awaitNodegroupActive(NODEGROUP);
     }
 
     @Test
@@ -225,7 +240,7 @@ class EksTest {
         CreateNodegroupResponse createResponse = eks.createNodegroup(CreateNodegroupRequest.builder()
                 .clusterName(clusterName)
                 .nodegroupName(nodegroupName)
-                .nodeRole("arn:aws:iam::000000000000:role/eks-node-role")
+                .nodeRole(TestFixtures.globalArn("iam", "000000000000", "role/eks-node-role"))
                 .subnets("subnet-12345678", "subnet-87654321")
                 .scalingConfig(NodegroupScalingConfig.builder()
                         .minSize(1)
@@ -241,9 +256,10 @@ class EksTest {
         assertThat(createResponse.nodegroup().clusterName()).isEqualTo(clusterName);
         assertThat(createResponse.nodegroup().nodegroupName()).isEqualTo(nodegroupName);
         assertThat(createResponse.nodegroup().nodegroupArn()).contains("nodegroup/" + clusterName + "/" + nodegroupName);
-        assertThat(createResponse.nodegroup().status()).isEqualTo(NodegroupStatus.ACTIVE);
+        assertThat(createResponse.nodegroup().status()).isIn(NodegroupStatus.CREATING, NodegroupStatus.ACTIVE);
         assertThat(createResponse.nodegroup().scalingConfig().desiredSize()).isEqualTo(2);
         assertThat(createResponse.nodegroup().labels()).containsEntry("workload", "api");
+        awaitNodegroupActive(nodegroupName);
         assertThat(createResponse.nodegroup().tags()).containsEntry("env", "test");
 
         ListNodegroupsResponse listResponse = eks.listNodegroups(ListNodegroupsRequest.builder()
@@ -279,7 +295,7 @@ class EksTest {
         CreateFargateProfileResponse createResponse = eks.createFargateProfile(CreateFargateProfileRequest.builder()
                 .clusterName(clusterName)
                 .fargateProfileName(fargateProfileName)
-                .podExecutionRoleArn("arn:aws:iam::000000000000:role/eks-fargate-role")
+                .podExecutionRoleArn(TestFixtures.globalArn("iam", "000000000000", "role/eks-fargate-role"))
                 .subnets("subnet-12345678", "subnet-87654321")
                 .selectors(FargateProfileSelector.builder()
                         .namespace("default")
@@ -292,7 +308,8 @@ class EksTest {
         assertThat(createResponse.fargateProfile().clusterName()).isEqualTo(clusterName);
         assertThat(createResponse.fargateProfile().fargateProfileName()).isEqualTo(fargateProfileName);
         assertThat(createResponse.fargateProfile().fargateProfileArn())
-                .matches("arn:aws:eks:[^:]+:[0-9]+:fargateprofile/" + clusterName + "/" + fargateProfileName + "/.+");
+                .matches("arn:" + TestFixtures.partition() + ":eks:[^:]+:[0-9]+:fargateprofile/"
+                        + clusterName + "/" + fargateProfileName + "/.+");
         assertThat(createResponse.fargateProfile().status()).isEqualTo(FargateProfileStatus.ACTIVE);
         assertThat(createResponse.fargateProfile().selectors()).hasSize(1);
         assertThat(createResponse.fargateProfile().selectors().get(0).labels()).containsEntry("app", "api");

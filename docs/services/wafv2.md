@@ -48,9 +48,29 @@ Floci emulates the AWS WAF v2 management API. Web ACLs, IP sets, regex pattern s
 | `ListTagsForResource` | Lists tags for a WAF resource |
 <!-- floci:actions:end -->
 
+With IAM enforcement on, each action is checked on the resources the AWS Service Authorization
+Reference lists for it, read from the request: a web ACL, IP set, regex pattern set or rule group by
+the ARN member a request gives (`ARN`, `ResourceARN`, `ResourceArn`, `WebACLArn`), as
+`arn:aws:wafv2:<region>:<account>:regional/webacl/<name>/<id>` or `global/...`, the ARNs WAF v2
+mints. `UpdateWebACL` and `UpdateRuleGroup` are checked on the resource whose current `LockToken`
+they give, of either scope the request's Region reaches. A request naming a resource by its `Name`,
+`Scope` and `Id` alone, and `CreateIPSet` and `CreateRegexPatternSet`, are checked on
+`<Scope>/<type>/*/*`, the scope as the request spells it (`REGIONAL` or `CLOUDFRONT`), and
+`CreateWebACL` and `CreateRuleGroup` on `*`, as the generated table reads them. An
+`aws:ResourceTag` condition reads the tags Floci keeps on the web ACL, IP set, regex pattern set or
+rule group.
+
 ## Scope
 
-WAF v2 resources are partitioned by `Scope`: `REGIONAL` (ALB, API Gateway, AppSync) or `CLOUDFRONT`. Pass `--scope` on every call; `CLOUDFRONT`-scoped requests must target `us-east-1` as on real AWS.
+WAF v2 resources are partitioned by `Scope`: `REGIONAL` (ALB, API Gateway, AppSync) or `CLOUDFRONT`. Pass `--scope` on every call; `CLOUDFRONT`-scoped requests target the partition's CloudFront region (`us-east-1`, or `cn-northwest-1` in China) as on real AWS. The `CLOUDFRONT` scope exists only where CloudFront does, the commercial and China partitions; elsewhere it is a `WAFInvalidParameterException`. See [AWS Partitions](../configuration/partitions.md).
+
+## IP set addresses
+
+`CreateIPSet` and `UpdateIPSet` require every entry in `Addresses` to be in CIDR notation matching the set's `IPAddressVersion`: an IPv4 address with a `/1`-`/32` prefix, or an IPv6 address with a `/1`-`/128` prefix (a `/0` prefix is rejected, matching AWS). A bare address with no prefix, a prefix outside that range, or an address that does not match the declared `IPAddressVersion` is rejected with `WAFInvalidParameterException`.
+
+## Tags
+
+Every WAF v2 resource accepts at most 50 tags. `TagResource`, `CreateWebACL`, `CreateIPSet`, `CreateRegexPatternSet` and `CreateRuleGroup` reject a request that would leave the resource with more than 50 tags with `WAFLimitsExceededException`; overwriting an existing key does not count toward the limit. Tag keys must be 1-128 characters and values 0-256 characters, both limited to letters, numbers, spaces and `_ . : / = + - @`. An invalid key or value is rejected with `WAFInvalidParameterException` (`Field: TAGS`, or `TAG_KEYS` for `UntagResource`).
 
 ## Example
 

@@ -1,0 +1,135 @@
+# Amazon SageMaker
+
+Floci emulates SageMaker control-plane APIs and runs real Docker containers for local training jobs and hosted endpoints. Containers use the SageMaker `/opt/ml` contract rather than mocks.
+
+## Supported operations
+
+| Area | Operations |
+| --- | --- |
+| Models | `CreateModel`, `DescribeModel`, `DeleteModel`, `ListModels` |
+| Endpoint configs | `CreateEndpointConfig`, `DescribeEndpointConfig`, `DeleteEndpointConfig`, `ListEndpointConfigs` |
+| Endpoints | `CreateEndpoint`, `DescribeEndpoint`, `UpdateEndpoint`, `DeleteEndpoint`, `ListEndpoints` |
+| Training | `CreateTrainingJob`, `DescribeTrainingJob`, `ListTrainingJobs`, `StopTrainingJob` |
+| Studio domains | `CreateDomain`, `DescribeDomain`, `ListDomains`, `UpdateDomain`, `DeleteDomain` |
+| User profiles | `CreateUserProfile`, `DescribeUserProfile`, `ListUserProfiles`, `UpdateUserProfile`, `DeleteUserProfile` |
+| Tags | `AddTags`, `ListTags`, `DeleteTags` |
+| Runtime | `POST /endpoints/{EndpointName}/invocations` |
+
+With IAM enforcement on, each action is checked on the resources the AWS Service Authorization
+Reference lists for it, read from the request: a model, an endpoint configuration, an endpoint or a
+training job by its name, as `arn:aws:sagemaker:<region>:<account>:<type>/<name>`, the ARN Floci
+mints, and a tag call on its `ResourceArn`. `CreateEndpoint` and `UpdateEndpoint` are checked on the
+endpoint their `EndpointName` names and the configuration their `EndpointConfigName` names, and
+`ListTags` on the resource its `ResourceArn` names; the other list actions name no resource and are
+checked on `*`. A create carrying `Tags` also needs `sagemaker:AddTags`. A runtime invocation is
+checked as `sagemaker:InvokeEndpoint` on the endpoint its path names, by the route botocore's
+SageMaker Runtime model gives it, and on the inference component its
+`X-Amzn-SageMaker-Inference-Component` header names. The model of a multi-model endpoint its
+`X-Amzn-SageMaker-Target-Model` header names is its `sagemaker:TargetModel` condition key, so a
+policy can allow `company_a/*` alone, as the SageMaker guide's example does.
+
+## Supported Actions
+
+<!-- floci:actions:start -->
+| Action | Description |
+| --- | --- |
+| `CreateModel` | Registers a model from `PrimaryContainer` or `Containers`; rejects an empty `Containers` array rather than dereferencing it. |
+| `DescribeModel` | Returns a model by name, scoped to the calling region. |
+| `DeleteModel` | Deletes a model by name, scoped to the calling region. |
+| `ListModels` | Lists models for the calling region; supports `NameContains`, `CreationTimeAfter`, `CreationTimeBefore`, `MaxResults` (1-100), and `NextToken` pagination. |
+| `CreateEndpointConfig` | Creates an endpoint configuration; every `ProductionVariants[].ModelName` must already exist. |
+| `DescribeEndpointConfig` | Returns an endpoint configuration by name, scoped to the calling region. |
+| `DeleteEndpointConfig` | Deletes an endpoint configuration by name, scoped to the calling region. |
+| `ListEndpointConfigs` | Lists endpoint configurations for the calling region; supports `MaxResults` and `NextToken`. |
+| `CreateEndpoint` | Starts hosting the configured model image asynchronously; the endpoint is `Creating` until the container passes its `/ping` check. |
+| `DescribeEndpoint` | Returns an endpoint's status, scoped to the calling region. |
+| `DeleteEndpoint` | Stops and removes the endpoint's container; a start still in flight for this endpoint discards its result instead of resurrecting the deleted record. |
+| `ListEndpoints` | Lists endpoints for the calling region; supports `MaxResults` and `NextToken`. |
+| `UpdateEndpoint` | Swaps an endpoint to a new endpoint configuration, restarting its container; a superseded in-flight start discards its result. |
+| `CreateTrainingJob` | Runs `AlgorithmSpecification.TrainingImage` asynchronously against the `/opt/ml` contract and uploads the resulting model artifacts to S3. |
+| `DescribeTrainingJob` | Returns a training job's status, scoped to the calling region. |
+| `ListTrainingJobs` | Lists training jobs for the calling region; supports `NameContains`, `StatusEquals`, `MaxResults`, and `NextToken`. |
+| `StopTrainingJob` | Stops a training job that is `InProgress` or `Stopping`; a no-op against a job already in a terminal state. |
+| `CreateDomain` | Creates an in-service Studio domain with its settings, VPC fields and tags. |
+| `DescribeDomain` | Returns a domain by ID in the caller's account and region. |
+| `ListDomains` | Lists domains in the caller's account and region with `MaxResults` and `NextToken`. |
+| `UpdateDomain` | Updates supplied domain settings and network fields. |
+| `DeleteDomain` | Deletes a domain after its user profiles have been removed. |
+| `CreateUserProfile` | Creates a profile in an existing domain with its own user settings. |
+| `DescribeUserProfile` | Returns a profile by domain ID and name. |
+| `ListUserProfiles` | Lists profiles with domain and name filters, sorting and pagination. |
+| `UpdateUserProfile` | Updates supplied user settings on an existing profile. |
+| `DeleteUserProfile` | Deletes a profile by domain ID and name. |
+| `AddTags` | Adds tags to a model, endpoint config, endpoint, training job, domain or user profile identified by ARN. |
+| `ListTags` | Lists tags on a SageMaker resource identified by ARN. |
+| `DeleteTags` | Removes tags by key from a SageMaker resource identified by ARN. |
+<!-- floci:actions:end -->
+
+Studio domains and user profiles are control-plane records. This emulation does not create EFS storage,
+Studio applications, or an IAM Identity Center user. Domain and profile operations return `InService`
+without waiting for those resources.
+
+## Training contract
+
+`CreateTrainingJob` starts `AlgorithmSpecification.TrainingImage` with command `train` unless `ContainerEntrypoint`/`ContainerArguments` are supplied. Floci writes SageMaker config files under `/opt/ml/input/config`, downloads channel data from S3 into `/opt/ml/input/data/<channel>`, waits for container exit, and uploads `/opt/ml/model` as `model.tar.gz` under `OutputDataConfig.S3OutputPath/<TrainingJobName>/output/`.
+
+## GPU-backed training
+
+On AWS, `ResourceConfig.InstanceType` *is* the hardware: `ml.g5.xlarge` provisions a machine that physically has one A10G. Floci has one host with whatever cards it has, so a GPU instance type is served by substituting a local device. That substitution is off by default and the SDK request is unchanged either way.
+
+How many accelerators each `ml.*` type carries is a property of AWS, so it ships with Floci in `sagemaker/instance-type-catalog.yaml`. Configuration covers only the local decision of which of this machine's devices may be handed out:
+
+```yaml
+floci:
+  services:
+    sagemaker:
+      gpu:
+        enabled: true
+        mode: cdi            # cdi | device-ids | count
+        devices:
+          - nvidia.com/gpu=GPU-0e1f2a3b
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `enabled` | Off by default. While off, every training container is CPU-only, exactly as before. |
+| `mode` | How the request reaches the daemon. `cdi` names [Container Device Interface](https://github.com/cncf-tags/container-device-interface) devices, `device-ids` uses daemon device ids, and `count` asks for a number and lets the daemon choose. |
+| `devices` | The devices Floci may use, for `cdi` and `device-ids`. Unset allows none, so a shared machine does not hand over every GPU by default. Name every device the same way, all by index or all by GPU UUID: a list that mixes them could name one card twice, which would count it as two, and is refused, as is one that mixes whole cards with slices of cards (`MIG-` UUIDs) or writes one index two ways (`0` and `00`). Ignored by `count`. |
+
+EC2 instances have settings of their own under `floci.services.ec2.gpu`, so enabling one service never hands GPUs to the other (see [EC2 GPU instance types](ec2.md#gpu-instance-types)).
+
+`mode` defaults to `cdi` because daemons differ: Podman resolves only CDI and will accept a count request while attaching no device ([containers/podman#22645](https://github.com/containers/podman/issues/22645)). Choosing CDI means a misconfiguration fails the container start rather than quietly training on CPU. Use `count` or `device-ids` against Docker.
+
+Floci does not reserve configured devices across concurrent training jobs. In `cdi` and `device-ids` modes, each job takes the first devices it needs from the allowlist, so two simultaneous one-GPU jobs can target the same local card and contend for memory.
+
+A training job fails with an explanatory `FailureReason`, rather than running on CPU, when:
+
+- the instance type belongs to a GPU family (`ml.g*`, `ml.p*`, `ml.inf*`, `ml.trn*`) that the catalog does not list, so its accelerator count is unknown
+- fewer devices are allowed than the instance type needs
+- `cdi` or `device-ids` is selected with no `devices` configured
+- `devices` names its devices in more than one way
+- `InstanceCount` is above one, since Floci runs a job as a single container
+
+Only the accelerator is substituted. An instance type also implies vCPU and memory, which Floci does not emulate for any service: EC2 instance types are metadata for `DescribeInstanceTypes` and do not size containers, and RDS records `DBInstanceClass` without acting on it. Resource limits are applied only where an API supplies an explicit number, as Lambda's `MemorySize` does.
+
+## Endpoint hosting
+
+`CreateEndpoint` starts the model image as a long-lived Docker container with command `serve`, port `8080`, `/ping` health checks, and `/invocations` runtime proxying. `ModelDataUrl` artifacts are downloaded from S3 and placed in `/opt/ml/model`.
+
+Endpoint containers are CPU-only for now; the `gpu` settings above apply to training jobs.
+
+Floci stops endpoint containers when it shuts down. With persistent storage, each endpoint that was `InService` or still `Creating` goes back to `Creating` when Floci starts again. Its container is started afresh from its endpoint config and model, `ModelDataUrl` included, and the endpoint reports `InService` once `/ping` answers. If the container can't be started, the endpoint reports `Failed` with the reason, for instance when its model was deleted. A container a crash left running is replaced, a `Failed` endpoint stays as it is, and one a crash left `Deleting` is deleted with its container. Endpoint containers are named after the endpoint's account, Region and name, so endpoints of the same name in two accounts or Regions don't share one.
+
+## Examples
+
+```python
+import boto3
+sm = boto3.client("sagemaker", endpoint_url="http://localhost:4566", region_name="us-east-1")
+sm.create_model(ModelName="m", PrimaryContainer={"Image":"my-image"}, ExecutionRoleArn="arn:aws:iam::000000000000:role/r")
+sm.create_endpoint_config(EndpointConfigName="cfg", ProductionVariants=[{"VariantName":"AllTraffic","ModelName":"m","InitialInstanceCount":1,"InstanceType":"ml.t2.medium"}])
+sm.create_endpoint(EndpointName="ep", EndpointConfigName="cfg")
+```
+
+```bash
+aws --endpoint-url=http://localhost:4566 sagemaker list-models
+```
