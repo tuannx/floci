@@ -13,6 +13,7 @@ import org.jboss.logging.Logger;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,9 @@ import java.util.regex.Pattern;
 public class CfnResourceDispatcher {
 
     private static final Logger LOG = Logger.getLogger(CfnResourceDispatcher.class);
+    /** The stack and logical id a resource created with no enclosing stack is provisioned, and named, under. */
+    private static final String STANDALONE_STACK = "cloudcontrol";
+    private static final String STANDALONE_RESOURCE = "resource";
 
     /** The service segment of a stub's {@code Arn} attribute: the mark of a resource nothing was created for. */
     private static final String STUB_ARN_SERVICE = "stub";
@@ -358,16 +362,23 @@ public class CfnResourceDispatcher {
     public StackResource provisionStandalone(String resourceType, JsonNode properties, String region,
                                              String accountId) {
         CloudFormationTemplateEngine engine = CloudFormationTemplateEngine.standalone(accountId, region,
-                "cloudcontrol", objectMapper,
+                STANDALONE_STACK, objectMapper,
                 value -> dynamicReferences.resolveDynamicReferences(value, region, false));
-        StackResource resource = provision("resource", resourceType, properties, engine, region, accountId,
-                "cloudcontrol", null, Map.of(), event -> {}, null, null, null, null, false);
+        StackResource resource = provision(STANDALONE_RESOURCE, resourceType, properties, engine, region, accountId,
+                STANDALONE_STACK, null, Map.of(), event -> {}, null, null, null, null, false);
         // No stack wraps a Cloud Control create, so it commits here; its attributes are kept for the
         // DeleteResource that follows, which must delete rather than undo the create.
         if (resource != null && !"CREATE_FAILED".equals(resource.getStatus())) {
             CfnRollback.commitCreate(resource);
         }
         return resource;
+    }
+
+    /** A name of the form {@link #provisionStandalone} generates for a resource whose properties give it none. */
+    public String generateStandaloneName(String resourceType, JsonNode properties) {
+        String generated = ProvisionContext.generatePhysicalName(STANDALONE_STACK, STANDALONE_RESOURCE, 0, false);
+        return registry.forType(resourceType)
+                .map(owner -> owner.generatedName(resourceType, properties, generated)).orElse(generated);
     }
 
     /**
@@ -404,6 +415,13 @@ public class CfnResourceDispatcher {
                     + " is disabled, so " + resource.getPhysicalId() + " cannot be deleted.", 400);
         }
         delete(resourceType, resource.getPhysicalId(), region);
+    }
+
+    /** Whether another of {@code stackResources} still declares what {@code resource} made, so its delete keeps it. */
+    public boolean isDeclaredElsewhere(StackResource resource, String region, Collection<StackResource> stackResources) {
+        return registry.forType(resource.getResourceType())
+                .map(owner -> owner.isDeclaredElsewhere(resource, region, stackResources))
+                .orElse(false);
     }
 
     /**

@@ -5,8 +5,6 @@ package io.floci.aws.services.apigateway;
 import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.InvalidPathException;
 import com.jayway.jsonpath.JsonPath;
-import com.jayway.jsonpath.spi.json.Jackson3JsonNodeJsonProvider;
-import com.jayway.jsonpath.spi.mapper.Jackson3MappingProvider;
 import com.networknt.schema.JsonSchema;
 import com.networknt.schema.JsonSchemaFactory;
 import com.networknt.schema.SpecVersion;
@@ -20,6 +18,7 @@ import io.floci.aws.core.common.CookieHeaders;
 import io.floci.aws.core.common.HttpHeaderFields;
 import io.floci.aws.core.common.IamEnforcementFilter;
 import io.floci.aws.core.common.JsonNodes;
+import io.floci.aws.core.common.JsonPaths;
 import io.floci.aws.core.common.LambdaFunctionErrors;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
@@ -228,10 +227,7 @@ public class ApiGatewayExecuteController {
         this.lambdaService = lambdaService;
         this.regionResolver = regionResolver;
         this.objectMapper = objectMapper;
-        this.jsonPathConfiguration = Configuration.builder()
-                .jsonProvider(new Jackson3JsonNodeJsonProvider(objectMapper))
-                .mappingProvider(new Jackson3MappingProvider(objectMapper))
-                .build();
+        this.jsonPathConfiguration = JsonPaths.configuration(objectMapper);
         this.vtlEngine = vtlEngine;
         this.serviceRouter = serviceRouter;
         this.awsServiceIntegrationMapper = new AwsServiceIntegrationMapper(objectMapper);
@@ -1747,12 +1743,12 @@ public class ApiGatewayExecuteController {
      * {@link ApiGatewayIntegrationAuthorizer#serviceCallRefusal} decides it, or nothing when it may. The source ARN
      * names the API, the stage, the request verb and the concrete request path in the API's Region, and the
      * integration's credentials have the stage's variables resolved. A request without an action is left for the
-     * dispatch to refuse.
+     * dispatch to refuse. {@code verifiedCredential} is the credential an {@code AWS_IAM} method verified the
+     * signature of, which an integration passing the caller through calls as.
      */
     private Optional<ApiGatewayIntegrationAuthorizer.ServiceCallRefusal> serviceCallRefusal(
             GatewayResponseScope scope, Integration integration, String service, String action, SentRequest request,
-            String region, String stageName, String httpMethod, String requestPath,
-            ExecuteApiSigV4Authorizer.CallerIdentity iamIdentity) {
+            String region, String stageName, String httpMethod, String requestPath, String verifiedCredential) {
         if (integrationAuthorizer == null || action == null || action.isBlank()) {
             return Optional.empty();
         }
@@ -1760,7 +1756,8 @@ public class ApiGatewayExecuteController {
         String credentials = StageVariables.substitute(integration.getCredentials(),
                 scope.stage() == null ? null : scope.stage().getVariables());
         return integrationAuthorizer.serviceCallRefusal(credentials, service, action, request, region, sourceArn,
-                AwsArnUtils.parse(sourceArn).accountId(), iamIdentity != null);
+                AwsArnUtils.parse(sourceArn).accountId(),
+                IntegrationCaller.of(credentials, verifiedCredential).authorization());
     }
 
     /**
@@ -2327,7 +2324,7 @@ public class ApiGatewayExecuteController {
                 Optional<ApiGatewayIntegrationAuthorizer.ServiceCallRefusal> refusal = serviceCallRefusal(scope,
                         integration, target.service(), query ? formParams.getFirst("Action") : target.action(),
                         query ? SentRequest.form(formParams) : SentRequest.json(requestJson), region, stageName,
-                        httpMethod, path, iamIdentity);
+                        httpMethod, path, verifiedCredential);
                 if (refusal.isPresent() && refusal.get().roleNotAssumable()) {
                     return gatewayResponse(scope, GatewayResponseType.API_CONFIGURATION_ERROR, 500,
                             "Internal server error");
@@ -2626,8 +2623,9 @@ public class ApiGatewayExecuteController {
             String jsonPath = "$." + source.substring("integration.response.body.".length());
             try {
                 JsonNode root = objectMapper.readTree(responseBody);
-                JsonNode node = VtlTemplateEngine.InputVariable.resolvePath(root, jsonPath);
-                return node.isMissingNode() ? null : JsonNodes.asText(node);
+                JsonNode node = VtlTemplateEngine.InputVariable.resolvePath(root, jsonPath,
+                        jsonPathConfiguration);
+                return bodyValueText(node);
             } catch (Exception e) {
                 return null;
             }
@@ -2829,14 +2827,19 @@ public class ApiGatewayExecuteController {
             String path = "$" + source.substring("method.request.body".length());
             Object resolved = JsonPath.using(jsonPathConfiguration).parse(root).read(path);
             JsonNode value = resolved instanceof JsonNode node ? node : objectMapper.valueToTree(resolved);
-            if (value.isMissingNode() || value.isNull()) {
-                return null;
-            }
-            return value.isContainer() ? value.toString() : JsonNodes.asText(value);
+            return bodyValueText(value);
         } catch (JacksonException | InvalidPathException exception) {
             LOG.debugv("Request body parameter {0} could not be resolved: {1}", source, exception.getMessage());
             return null;
         }
+    }
+
+    /** A value selected from a body as parameter text: null when missing or null, a container as its JSON. */
+    private static String bodyValueText(JsonNode value) {
+        if (value.isMissingNode() || value.isNull()) {
+            return null;
+        }
+        return value.isContainer() ? value.toString() : JsonNodes.asText(value);
     }
 
     // ──────────────────────────── MOCK ────────────────────────────
@@ -3477,7 +3480,7 @@ public class ApiGatewayExecuteController {
                 }
                 CloudMapInstanceResolver.Endpoint instance;
                 try {
-                    instance = cloudMapInstanceResolver.pickInstance(integrationUri).orElse(null);
+                    instance = cloudMapInstanceResolver.pickInstance(integrationUri, region).orElse(null);
                 } catch (AwsException e) {
                     LOG.warnv("Cloud Map service unresolvable for v2 integration: {0}: {1}",
                             integrationUri, e.getMessage());

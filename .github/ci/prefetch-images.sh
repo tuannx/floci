@@ -300,7 +300,7 @@ fi
 # postgres:<version>-alpine to the engine version its tests request (16.3), and the CloudFormation
 # provisioner tests reach it through Redshift. It was pulled inline in every shard.
 REDSHIFT_PG_IMAGE="$(grep -oE 'image-version: *postgres:[^ ]+' src/main/resources/application.yml | awk '{print $2}')"
-grep -qE '/redshift/|/cloudformation/|GlueRedshiftEtlDockerNightlyIntegrationTest|RdsZeroEtlInitialLoadDockerNightlyIntegrationTest|RdsZeroEtlReplicationDockerNightlyIntegrationTest|DmsPostgresToRedshiftDockerNightlyIntegrationTest|DmsPostgresCdcToRedshiftDockerNightlyIntegrationTest|DmsMySqlToRedshiftDockerNightlyIntegrationTest' "$SHARD_FILE" && [ -n "$REDSHIFT_PG_IMAGE" ] && pull "$REDSHIFT_PG_IMAGE"
+grep -qE '/redshift/|/cloudformation/|GlueRedshiftEtlDockerNightlyIntegrationTest|RdsZeroEtlInitialLoadDockerNightlyIntegrationTest|RdsZeroEtlReplicationDockerNightlyIntegrationTest|DmsPostgresToRedshiftDockerNightlyIntegrationTest|DmsPostgresCdcToRedshiftDockerNightlyIntegrationTest|DmsMySqlToRedshiftDockerNightlyIntegrationTest|DmsMySqlCdcToRedshiftDockerNightlyIntegrationTest' "$SHARD_FILE" && [ -n "$REDSHIFT_PG_IMAGE" ] && pull "$REDSHIFT_PG_IMAGE"
 grep -qE '/rds/|/rdsdata/|RdsPostgresTelemetryDockerNightlyIntegrationTest|RedshiftFederatedPostgresDockerNightlyIntegrationTest|DmsPostgresToRedshiftDockerNightlyIntegrationTest|DmsPostgresCdcToRedshiftDockerNightlyIntegrationTest' "$SHARD_FILE" && pull postgres:16.3-alpine
 # RdsEndpointsInVpcDockerNightlyIntegrationTest serves each instance through a relay on EC2's socat image.
 starts RdsEndpointsInVpcDockerNightlyIntegrationTest && configured_image ec2 socat-image
@@ -392,11 +392,18 @@ fi
 starts RedshiftFederatedMysqlDockerNightlyIntegrationTest && [ -n "$MYSQL_DEFAULT" ] && pull "$MYSQL_DEFAULT"
 # DmsMySqlToRedshiftDockerNightlyIntegrationTest loads a DMS task from RDS MySQL at its default version.
 starts DmsMySqlToRedshiftDockerNightlyIntegrationTest && [ -n "$MYSQL_DEFAULT" ] && pull "$MYSQL_DEFAULT"
+# DmsMySqlCdcToRedshiftDockerNightlyIntegrationTest replicates MySQL binlog changes to Redshift.
+starts DmsMySqlCdcToRedshiftDockerNightlyIntegrationTest && [ -n "$MYSQL_DEFAULT" ] && pull "$MYSQL_DEFAULT"
 # RdsMysqlIamUserDockerNightlyIntegrationTest logs IAM users in to MySQL at its default version and at 8.4, and to
 # MariaDB at its default.
 if starts RdsMysqlIamUserDockerNightlyIntegrationTest; then
     [ -n "$MYSQL_DEFAULT" ] && pull "$MYSQL_DEFAULT" && pull "${MYSQL_DEFAULT%:*}:8.4"
     [ -n "$MARIADB_DEFAULT" ] && pull "$MARIADB_DEFAULT"
+fi
+# RdsMysqlRestoreClientCommandsDockerNightlyIntegrationTest replays dumps into MySQL 8.0.36, MySQL 8.0 and MariaDB 10.11.
+if starts RdsMysqlRestoreClientCommandsDockerNightlyIntegrationTest; then
+    [ -n "$MYSQL_DEFAULT" ] && pull "${MYSQL_DEFAULT%:*}:8.0.36" && pull "${MYSQL_DEFAULT%:*}:8.0"
+    [ -n "$MARIADB_DEFAULT" ] && pull "${MARIADB_DEFAULT%:*}:10.11"
 fi
 # The InfluxDB and k3s pins live in application.yml like the sidecars above.
 INFLUX_IMAGE="$(grep -oE 'default-image: *"influxdb:[^"]+"' src/main/resources/application.yml | grep -oE '"[^"]+"' | tr -d '"')"

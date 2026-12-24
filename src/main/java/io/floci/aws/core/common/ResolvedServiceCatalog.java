@@ -18,6 +18,7 @@ import io.floci.aws.services.aps.ApsDataPlaneController;
 import io.floci.aws.services.aps.ApsScraperController;
 import io.floci.aws.services.athena.AthenaRestController;
 import io.floci.aws.services.backup.BackupController;
+import io.floci.aws.services.backup.BackupRestoreTestingController;
 import io.floci.aws.services.batch.BatchController;
 import io.floci.aws.services.bedrock.BedrockController;
 import io.floci.aws.services.bedrockagentcore.BedrockAgentCoreController;
@@ -112,6 +113,7 @@ import io.floci.aws.services.ram.RamController;
 import io.floci.aws.services.rdsdata.RdsDataController;
 import io.floci.aws.services.resourceexplorer2.ResourceExplorer2Controller;
 import io.floci.aws.services.resourcegroups.ResourceGroupsController;
+import io.floci.aws.services.rolesanywhere.RolesAnywhereController;
 import io.floci.aws.services.route53.Route53Controller;
 import io.floci.aws.services.rum.RumController;
 import io.floci.aws.services.s3.S3Controller;
@@ -672,7 +674,8 @@ public class ResolvedServiceCatalog implements StorageCatalog {
                         "backup", storageMode(config.storage().services().backup().mode(), config.storage().mode()),
                         config.storage().services().backup().flushIntervalMs(), null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON),
-                        Set.of(), Set.of("backup"), Set.of(), Set.of(BackupController.class)),
+                        Set.of(), Set.of("backup"), Set.of(),
+                        Set.of(BackupController.class, BackupRestoreTestingController.class)),
                 descriptor("resource-explorer-2", "resourceexplorer2",
                         config.services().resourceexplorer2().enabled(), true,
                         "resourceexplorer2",
@@ -853,6 +856,10 @@ public class ResolvedServiceCatalog implements StorageCatalog {
                         "signer", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON),
                         Set.of(), Set.of("signer"), Set.of(), Set.of(SignerController.class)),
+                descriptor("rolesanywhere", "rolesanywhere", config.services().rolesanywhere().enabled(), true,
+                        "rolesanywhere", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
+                        protocols(ServiceProtocol.REST_JSON),
+                        Set.of(), Set.of("rolesanywhere"), Set.of(), Set.of(RolesAnywhereController.class)),
                 descriptor("cognito-identity", "cognitoidentity",
                         config.services().cognitoidentity().enabled(), true,
                         "cognitoidentity", config.storage().mode(), 5000L, null, ServiceProtocol.JSON,
