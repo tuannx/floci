@@ -449,6 +449,30 @@ final class EmrSparkSteps {
     }
 
     /**
+     * Whether a cluster installs Zeppelin: its {@code Applications} name it, unless its release is of the AWS runtime
+     * for Apache Spark, whose applications do not include it.
+     */
+    static boolean installsZeppelin(String releaseLabel, String applications, ObjectMapper objectMapper) {
+        return installs(releaseLabel, applications, objectMapper, EmrZeppelin.APPLICATION);
+    }
+
+    /**
+     * Whether a cluster installs Oozie: its {@code Applications} name it, unless its release is of the AWS runtime for
+     * Apache Spark, whose release notes say "Pig and Oozie are not included".
+     */
+    static boolean installsOozie(String releaseLabel, String applications, ObjectMapper objectMapper) {
+        return installs(releaseLabel, applications, objectMapper, EmrOozie.APPLICATION);
+    }
+
+    /**
+     * Whether a cluster installs Hue: its {@code Applications} name it, unless its release is of the AWS runtime for
+     * Apache Spark, whose applications do not include it.
+     */
+    static boolean installsHue(String releaseLabel, String applications, ObjectMapper objectMapper) {
+        return installs(releaseLabel, applications, objectMapper, EmrHue.APPLICATION);
+    }
+
+    /**
      * Whether a cluster installs Flink: its {@code Applications} name it, unless its release is of the AWS runtime for
      * Apache Spark, whose applications do not include it.
      */
@@ -546,6 +570,42 @@ final class EmrSparkSteps {
      */
     static Map<String, String> livyLog4j(String configurations, ObjectMapper objectMapper) {
         return properties(configurations, objectMapper, "livy-log4j");
+    }
+
+    /**
+     * The variables a cluster's {@code zeppelin-env} exports, its nested {@code export} classification's properties,
+     * which "Change values in the Zeppelin environment" and go in Zeppelin's {@code zeppelin-env.sh}.
+     */
+    static Map<String, String> zeppelinEnvironment(String configurations, ObjectMapper objectMapper) {
+        return exports(configurations, objectMapper, "zeppelin-env");
+    }
+
+    /**
+     * The properties of a cluster's {@code zeppelin-site}, which "Change configuration settings in zeppelin-site.xml".
+     */
+    static Map<String, String> zeppelinSite(String configurations, ObjectMapper objectMapper) {
+        return properties(configurations, objectMapper, "zeppelin-site");
+    }
+
+    /**
+     * The variables a cluster's {@code oozie-env} exports, its nested {@code export} classification's properties,
+     * which "Change values in Oozie's environment" and go in Oozie's {@code oozie-env.sh}.
+     */
+    static Map<String, String> oozieEnvironment(String configurations, ObjectMapper objectMapper) {
+        return exports(configurations, objectMapper, "oozie-env");
+    }
+
+    /**
+     * The sections of a cluster's {@code hue-ini}, which "Change values in Hue's ini file", each a nested
+     * classification ({@link EmrHue.Section#merged}).
+     */
+    static EmrHue.Section hueIni(String configurations, ObjectMapper objectMapper) {
+        return EmrHue.Section.merged(classified(configurations, objectMapper, EmrHue.CLASSIFICATION));
+    }
+
+    /** The properties of a cluster's {@code oozie-site}, which "Change values in Oozie's oozie-site.xml file". */
+    static Map<String, String> oozieSite(String configurations, ObjectMapper objectMapper) {
+        return properties(configurations, objectMapper, "oozie-site");
     }
 
     /**

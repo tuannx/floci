@@ -334,13 +334,13 @@ import json
 import re
 import sys
 import unicodedata
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 from regen_partitions import latest_version, resolve_botocore_data
 from regen_query_services import latest_model_dir, load_model
+import vendored_sources
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = REPO_ROOT / "src/main/resources/aws/iam-authorized-actions.json"
@@ -364,10 +364,25 @@ SESSION_CLAIM_RE = re.compile(r"^https://aws\.amazon\.com/[a-z][a-z0-9_]*$")
 # The AWS Secrets Manager API reference's required permissions of each operation the Service Reference lists as
 # authorized by another of its actions, as tools/aws/fetch_secretsmanager_required_permissions.py copies them.
 REQUIRED_PERMISSIONS = REPO_ROOT / "tools/aws/sources/secretsmanager-required-permissions.json"
+# Namespaces whose Service Reference document lists no operation, each with the vendored pages that pair its actions
+# with operations (`with_vendored_operations`): S3 Express One Zone's, as tools/aws/fetch_s3express_permissions.py
+# copies the user guide's table of directory bucket operations and each operation's API reference page.
+VENDORED_OPERATION_SOURCES = {"s3express": REPO_ROOT / "tools/aws/sources/s3express-permissions.json"}
+# Namespaces whose Service Reference document lists no operation and whose requests are another service's operations
+# made through their endpoint, each with the vendored pages saying so (`with_listed_operations`): S3 Object Lambda's, as
+# tools/aws/fetch_s3_object_lambda.py copies the S3 user guide's sentence and the Service Authorization Reference's
+# links from each action to the S3 API reference.
+LISTED_OPERATION_SOURCES = {"s3-object-lambda": REPO_ROOT / "tools/aws/sources/s3-object-lambda.json"}
+# The page of an S3 API reference operation, named after it.
+API_PAGE_RE = re.compile(r"https://docs\.aws\.amazon\.com/AmazonS3/latest/API/API_(?P<operation>[A-Z][A-Za-z0-9]+)"
+                         r"\.html")
 # The permissions bullets from the S3 Tables CreateTable and CreateTableBucket API reference pages.
 S3TABLES_REQUIRED_PERMISSIONS = REPO_ROOT / "tools/aws/sources/s3tables-required-permissions.json"
 # The notes of the DynamoDB API reference naming the IAM actions a request member needs.
 DYNAMODB_REQUIRED_PERMISSIONS = REPO_ROOT / "tools/aws/sources/dynamodb-required-permissions.json"
+# The sentences of the DynamoDB developer guide's global tables security pages naming the actions each operation on a
+# global table needs and where, as tools/aws/fetch_dynamodb_global_tables_permissions.py copies them.
+DYNAMODB_GLOBAL_TABLES_PERMISSIONS = REPO_ROOT / "tools/aws/sources/dynamodb-global-tables-permissions.json"
 STEPFUNCTIONS_VERSION_PERMISSIONS = REPO_ROOT / "tools/aws/sources/stepfunctions-version-permissions.json"
 # The ACL permission the Amazon S3 POST Object page says a browser upload needs, and the access policy permissions
 # each ACL permission maps to, as tools/aws/fetch_s3_post_object_permissions.py copies them.
@@ -648,17 +663,18 @@ MEASURED_VERSIONED: dict[tuple[str, str], tuple[str, str, str, str]] = {
 
 
 def _get_json(url: str):
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
-        return json.loads(response.read().decode("utf-8"))
+    body = vendored_sources.fetch_bytes(url, headers={"Accept": "application/json"}, timeout=FETCH_TIMEOUT_SECONDS)
+    return json.loads(body.decode("utf-8"))
 
 
 def fetch_references(source_dir: Path | None) -> tuple[list[dict], str]:
-    """Every service's reference document and a provenance label for where they came from."""
+    """Every service's reference document and a provenance label for where they came from, a document listing no
+    operation given those its vendored pages pair its actions with (`with_vendored_operations`) or those the other
+    documents list its actions for (`with_listed_operations`)."""
     if source_dir is not None:
         documents = [json.loads(path.read_text(encoding="utf-8"))
                      for path in sorted(source_dir.glob("*.json")) if not path.name.startswith("_")]
-        return documents, f"--source-dir {source_dir}"
+        return with_listed_operations(with_vendored_operations(documents)), f"--source-dir {source_dir}"
     index = _get_json(INDEX_URL)
     if not isinstance(index, list) or not index:
         raise ValueError("the Service Reference index must be a non-empty list")
@@ -669,7 +685,128 @@ def fetch_references(source_dir: Path | None) -> tuple[list[dict], str]:
         urls.append(entry["url"])
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
         documents = list(pool.map(_get_json, urls))
-    return documents, INDEX_URL
+    return with_listed_operations(with_vendored_operations(documents)), INDEX_URL
+
+
+def vendored_operations(namespace: str, source: dict, published: set[str]) -> list[dict]:
+    """The operations `source`, a namespace's vendored pages (`VENDORED_OPERATION_SOURCES`), pairs its actions with, as
+    the Service Reference lists another namespace's: each with the actions authorizing it and the SDK client whose
+    operations page links to it. An operation is authorized by the action its page says it is, beside the one a request
+    element it sets needs (CreateBucket's tags, `s3express:TagResource`), and by the one the table of operations gives
+    it, its client the one whose page pairs it; an action neither pairs with an operation is the operation of its own
+    name, when one client's operations page links to one and the pages say an action is the operation of its name
+    (`sameName`: "you usually allow or deny access to the API operation with the same name"), as the access point
+    operations, which the S3 user guide says "operate on the accesspoint resource type". A row whose operation no page
+    pairs with a client, an action paired by name without that sentence or whose name the operations pages of several
+    clients link to, and an action the namespace does not publish are refused."""
+    found: dict[tuple[str, str], set[str]] = {}
+    clients: dict[str, set[str]] = {}
+    for entry in source["permissions"]:
+        if entry["action"] not in published:
+            raise ValueError(f"{namespace}: the vendored pages name {entry['action']}, which the namespace does not "
+                             f"publish")
+        found.setdefault((entry["client"], entry["operation"]), set()).add(entry["action"])
+        clients.setdefault(entry["operation"], set()).add(entry["client"])
+    for row in source["table"]:
+        paired = clients.get(row["operation"], set())
+        if len(paired) != 1 or row["action"] not in published:
+            raise ValueError(f"{namespace}: the table gives {row['operation']} {row['action']}, which the pages pair "
+                             f"with {sorted(paired) or 'no client'}")
+        found[(next(iter(paired)), row["operation"])].add(row["action"])
+    for action, named in source["namesakes"].items():
+        if not source.get("sameName"):
+            raise ValueError(f"{namespace}: {action} pairs with no operation, and the pages no longer say an action is "
+                             f"the operation of its name")
+        if len(named) != 1 or action not in published:
+            raise ValueError(f"{namespace}: {action} pairs with no operation, and the operations pages of "
+                             f"{named or 'no client'} link to one of its name")
+        found.setdefault((named[0], action.split(":", 1)[1]), set()).add(action)
+    return [{"Name": operation,
+             "AuthorizedActions": [{"Name": action.split(":", 1)[1], "Service": namespace}
+                                   for action in sorted(actions)],
+             "SDK": [{"Name": client, "Package": "Boto3"}]}
+            for (client, operation), actions in sorted(found.items(), key=lambda item: (item[0][1], item[0][0]))]
+
+
+def with_vendored_operations(documents: list[dict],
+                             sources: dict[str, Path] = VENDORED_OPERATION_SOURCES) -> list[dict]:
+    """`documents`, each of a namespace `sources` gives vendored pages for given the operations they pair its actions
+    with (`vendored_operations`). A namespace whose document lists operations of its own is refused: the Service
+    Reference then pairs them, and the pages would be a second answer."""
+    found = []
+    for document in documents:
+        path = sources.get(document.get("Name"))
+        if path is not None:
+            if document.get("Operations"):
+                raise ValueError(f"the Service Reference now lists operations for {document['Name']}: read them "
+                                 f"instead of {path.name}")
+            published = {f"{document['Name']}:{action['Name']}" for action in document.get("Actions") or []}
+            document = {**document, "Operations": vendored_operations(
+                document["Name"], json.loads(path.read_text(encoding="utf-8")), published)}
+        found.append(document)
+    return found
+
+
+def listed_operations(namespace: str, source: dict, documents: list[dict], published: set[str]) -> list[dict]:
+    """The operations of a namespace whose requests are another service's operations made through its endpoint
+    (`source`'s `through`: "Making requests through Amazon S3 Object Lambda Access Points works the same as making
+    requests through other access points"): each operation another document lists as authorized by one of the
+    namespace's actions, with that action and the clients the listing gives (HeadObject's `s3-object-lambda:GetObject`),
+    and the operation of each S3 API reference page the Service Authorization Reference links one of its actions to
+    (`links`) that no listing pairs with one, with that action and the one client of the listed operations
+    (`s3-object-lambda:WriteGetObjectResponse`'s). An action linked to the page of an operation the listing pairs with
+    another of its actions is left out: the listing answers that operation. A source no longer saying requests are
+    made through the namespace, an operation listed with several of its actions or twice with different ones, listed
+    operations of several clients, a link to no operation's page and an action the namespace does not publish are
+    refused."""
+    if not source.get("through"):
+        raise ValueError(f"{namespace}: the vendored pages no longer say its requests are made through it")
+    found: dict[str, dict] = {}
+    for document in documents:
+        if document.get("Name") == namespace:
+            continue
+        for operation in document.get("Operations") or []:
+            mine = sorted(f"{namespace}:{action['Name']}" for action in operation.get("AuthorizedActions") or []
+                          if action.get("Service") == namespace)
+            if not mine:
+                continue
+            listed = found.get(operation["Name"])
+            if len(mine) != 1 or mine[0] not in published or listed is not None and listed["action"] != mine[0]:
+                raise ValueError(f"{namespace}: {document['Name']} lists {operation['Name']} as authorized by {mine}, "
+                                 f"not one action the namespace publishes")
+            found[operation["Name"]] = {"action": mine[0], "SDK": [dict(sdk) for sdk in operation.get("SDK") or []]}
+    clients = {sdk["Name"] for entry in found.values() for sdk in entry["SDK"]}
+    if len(clients) != 1:
+        raise ValueError(f"{namespace}: the operations listed with its actions are of the clients {sorted(clients)}, "
+                         f"not one")
+    client = clients.pop()
+    for action, url in sorted(source["links"].items()):
+        page = API_PAGE_RE.fullmatch(url)
+        if action not in published or page is None:
+            raise ValueError(f"{namespace}: the reference links {action} to {url}, not a published action to the page "
+                             f"of an operation")
+        found.setdefault(page.group("operation"), {"action": action, "SDK": [{"Name": client, "Package": "Boto3"}]})
+    return [{"Name": operation, "AuthorizedActions": [{"Name": entry["action"].split(":", 1)[1], "Service": namespace}],
+             "SDK": entry["SDK"]} for operation, entry in sorted(found.items())]
+
+
+def with_listed_operations(documents: list[dict],
+                           sources: dict[str, Path] = LISTED_OPERATION_SOURCES) -> list[dict]:
+    """`documents`, each of a namespace `sources` gives vendored pages for given the operations the others list its
+    actions for (`listed_operations`). A namespace whose document lists operations of its own is refused: the Service
+    Reference then pairs them."""
+    found = []
+    for document in documents:
+        path = sources.get(document.get("Name"))
+        if path is not None:
+            if document.get("Operations"):
+                raise ValueError(f"the Service Reference now lists operations for {document['Name']}: read them "
+                                 f"instead of {path.name}")
+            published = {f"{document['Name']}:{action['Name']}" for action in document.get("Actions") or []}
+            document = {**document, "Operations": listed_operations(
+                document["Name"], json.loads(path.read_text(encoding="utf-8")), documents, published)}
+        found.append(document)
+    return found
 
 
 def authorized_actions_from(documents: list[dict]) -> dict[str, dict[str, str]]:
@@ -1251,12 +1388,44 @@ def post_object_tagging_header(source: dict | None) -> str | None:
     return tagging.get("header") if tagging else None
 
 
+def _acl_grant_well_formed(grant, permissions: dict, groups: dict) -> bool:
+    """Whether `grant` gives one grantee, a predefined group of `groups`, an owner or a named one, permissions of
+    `permissions`."""
+    if not isinstance(grant, dict) or len(set(grant) & {"group", "owner", "named"}) != 1 \
+            or not set(grant) <= {"group", "owner", "named", "permissions"}:
+        return False
+    given = grant.get("permissions")
+    return isinstance(given, list) and bool(given) and all(permission in permissions for permission in given) \
+        and ("group" not in grant or grant["group"] in groups) \
+        and ("owner" not in grant or grant["owner"] in {"", "bucket", "object"}) \
+        and ("named" not in grant or isinstance(grant["named"], str) and bool(grant["named"]))
+
+
 def _acl_grants_well_formed(grants) -> bool:
     """Whether `grants` is each ACL permission's actions on a bucket and on an object, a non-empty list of actions
     that create new objects only, every action one of the permissions maps to, and a non-empty list of actions the
-    grant creating new objects admits only to the owners of an existing object."""
-    if not isinstance(grants, dict) or set(grants) != {"permissions", "newObjectsOnly", "ownersOnly"}:
+    grant creating new objects admits only to the owners of an existing object; the default ACL's grants, each canned
+    ACL's kinds and grants, and what a grant to each predefined group admits."""
+    if not isinstance(grants, dict) or set(grants) != {"permissions", "newObjectsOnly", "ownersOnly", "defaultAcl",
+                                                       "canned", "groups"}:
         return False
+    groups, permissions, canned = grants["groups"], grants["permissions"], grants["canned"]
+    if not isinstance(groups, dict) or not isinstance(permissions, dict) or not all(
+            isinstance(said, dict) and set(said) <= {"unsigned"} and isinstance(said.get("unsigned", False), bool)
+            for said in groups.values()):
+        return False
+    if not isinstance(grants["defaultAcl"], list) or not grants["defaultAcl"] or not all(
+            _acl_grant_well_formed(grant, permissions, groups) for grant in grants["defaultAcl"]) \
+            or not isinstance(canned, dict) or not canned:
+        return False
+    for acl in canned.values():
+        if not isinstance(acl, dict) or not set(acl) <= {"on", "grants", "ignoredCreating"} \
+                or not isinstance(acl.get("on"), list) or not acl["on"] \
+                or not isinstance(acl.get("ignoredCreating", []), list) \
+                or not all(kind in {"bucket", "object"} for kind in acl["on"] + acl.get("ignoredCreating", [])) \
+                or not isinstance(acl.get("grants"), list) or not acl["grants"] \
+                or not all(_acl_grant_well_formed(grant, permissions, groups) for grant in acl["grants"]):
+            return False
     permissions, new_objects_only = grants["permissions"], grants["newObjectsOnly"]
     owners_only = grants["ownersOnly"]
     if not isinstance(permissions, dict) or not permissions or not isinstance(new_objects_only, list) \
@@ -1275,6 +1444,100 @@ def _acl_grants_well_formed(grants) -> bool:
     return all(action in mapped for action in new_objects_only)
 
 
+# A sentence of the canned ACL table's "Permissions added to ACL" giving a grantee permissions: "Owner gets
+# FULL_CONTROL", "The LogDelivery group gets WRITE and READ_ACP permissions on the bucket", "Both the object owner and
+# the bucket owner get FULL_CONTROL over the object".
+CANNED_GRANT_RE = re.compile(r"^(?P<grantee>.+?) gets? (?P<permissions>[A-Z][A-Z_]*(?:(?:,| and) [A-Z][A-Z_]*)*)"
+                             r"(?![A-Za-z_])")
+# A grantee the table names as a predefined group, by the last part of the URI it is represented by: "The AllUsers
+# group (see Who is a grantee?)".
+CANNED_GROUP_RE = re.compile(r"^The (?P<group>[A-Za-z]+) group\b")
+# An owner the table names, of the resource or of the kind of resource the word before it names: "Owner", "Object
+# owner", "the bucket owner".
+CANNED_OWNER_RE = re.compile(r"\b(?:(?P<kind>[A-Za-z]+) )?owner\b", re.IGNORECASE)
+# A sentence of a canned ACL's row saying S3 ignores it where a kind of resource is created with it.
+CANNED_IGNORED_RE = re.compile(r"^If you specify this canned ACL when creating an? (?P<kind>[a-z]+), Amazon S3 "
+                               r"ignores it\.$")
+# What a predefined group's sentences say of the requests a grant to it admits: "However, all requests must be signed
+# (authenticated)", "The requests can be signed (authenticated) or unsigned (anonymous)".
+GROUP_SIGNED_RE = re.compile(r"\brequests (?P<modal>must|can) be signed \(authenticated\)"
+                             r"(?P<unsigned> or unsigned \(anonymous\))?")
+
+
+def acl_groups(source: dict) -> dict[str, dict]:
+    """By the URI of each predefined group of the S3 user guide's ACL overview, whether a grant to the group admits an
+    unsigned request (`unsigned`), as the sentences describing it say: the Authenticated Users group's "However, all
+    requests must be signed (authenticated)", the All Users group's "The requests can be signed (authenticated) or
+    unsigned (anonymous)"; nothing for a group they say neither of (the Log Delivery group). A group they say it of
+    twice fails the generation, and so do groups of which none is said to admit unsigned requests, or none to need
+    them signed: a reworded sentence would otherwise read as saying nothing of its group."""
+    found = {}
+    for group in source["groups"]:
+        said = [match for sentence in group["sentences"] if (match := GROUP_SIGNED_RE.search(sentence))]
+        if len(said) > 1:
+            raise ValueError(f"the S3 ACL overview says {len(said)} times what requests a grant to the "
+                             f"{group['group']} admits, not once")
+        found[group["uri"]] = ({"unsigned": said[0].group("modal") == "can" and bool(said[0].group("unsigned"))}
+                               if said else {})
+    for unsigned in (True, False):
+        if not any(said.get("unsigned") is unsigned for said in found.values()):
+            raise ValueError(f"the S3 ACL overview says of no predefined group that a grant to it admits "
+                             f"{'unsigned' if unsigned else 'only signed'} requests: its wording changed")
+    return dict(sorted(found.items()))
+
+
+def canned_acls(source: dict, permissions: set[str], kinds: list[str], groups: dict[str, dict]) -> dict[str, dict]:
+    """Each canned ACL of the S3 user guide's ACL overview: the kinds of resource its row says it applies to (`on`, of
+    those the mapping table has a column for), the grants of its "Permissions added to ACL" (`grants`), each to a
+    predefined group, by the URI whose last part the row names the group by (`group`), to an owner (`owner`: of the
+    kind of resource the row names before "owner", or of the resource itself, ""), or to a grantee the row names and
+    the page gives no ID for (`named`: "Amazon EC2"), with the permissions of the mapping table it gets; and the kinds
+    of resource whose creation it says S3 ignores it for (`ignoredCreating`). The page says "When Amazon S3 receives a
+    request with a canned ACL in the request, it adds the predefined grants to the ACL of the resource", the default
+    ACL (`defaultAcl`). A permission the mapping table does not map, a group no URI is represented by, a sentence
+    naming a permission it maps that reads as no grant, and a row applying to no kind or adding no grant fail the
+    generation."""
+    found = {}
+    for row in source["rows"]:
+        on = [kind for kind in kinds if re.search(rf"\b{kind}\b", row["appliesTo"], re.IGNORECASE)]
+        grants, ignored = [], []
+        for sentence in row["permissions"]:
+            ignoring = CANNED_IGNORED_RE.match(sentence)
+            if ignoring is not None and ignoring.group("kind") in kinds:
+                ignored.append(ignoring.group("kind"))
+                continue
+            granted = CANNED_GRANT_RE.match(sentence)
+            if granted is None:
+                named = sorted(set(re.findall(r"[A-Z][A-Z_]*", sentence)) & permissions)
+                if named:
+                    raise ValueError(f"the S3 ACL overview's {row['acl']} canned ACL names {named} in "
+                                     f"{sentence!r}, which reads as no grant: its wording changed")
+                continue
+            given = re.findall(r"[A-Z][A-Z_]*", granted.group("permissions"))
+            if any(permission not in permissions for permission in given):
+                raise ValueError(f"the S3 ACL overview's {row['acl']} canned ACL grants {given}, which its mapping "
+                                 f"table does not map to access policy permissions")
+            grantee = granted.group("grantee")
+            group = CANNED_GROUP_RE.match(grantee)
+            owners = [match.group("kind") or "" for match in CANNED_OWNER_RE.finditer(grantee)]
+            if group is not None:
+                uris = [uri for uri in groups if uri.rsplit("/", 1)[-1] == group.group("group")]
+                if len(uris) != 1:
+                    raise ValueError(f"the S3 ACL overview's {row['acl']} canned ACL grants the "
+                                     f"{group.group('group')} group, which {len(uris)} predefined groups' URIs name")
+                grants.append({"group": uris[0], "permissions": given})
+            elif owners:
+                grants += [{"owner": kind.lower() if kind.lower() in kinds else "", "permissions": given}
+                           for kind in owners]
+            else:
+                grants.append({"named": grantee, "permissions": given})
+        if not on or not grants:
+            raise ValueError(f"the S3 ACL overview's {row['acl']} canned ACL applies to {on} and adds {grants}, not a "
+                             f"grant to a kind of resource")
+        found[row["acl"]] = {"on": on, "grants": grants, **({"ignoredCreating": ignored} if ignored else {})}
+    return found
+
+
 def acl_grants(documents: list[dict], source: dict | None) -> dict:
     """What an ACL grant admits its grantee to, from the S3 user guide's ACL overview: the actions each ACL permission
     maps to when granted on a bucket and on an object (`permissions`), spelled as the reference lists them, and those
@@ -1283,8 +1546,11 @@ def acl_grants(documents: list[dict], source: dict | None) -> dict:
     allows deletions and overwrites of those objects" (WRITE on a bucket), and those the grant admits only to the
     owners of an existing object (`ownersOnly`): the actions of its deletions, which the DeleteObject page says every
     deletion of an object needs ("you must always have the s3:DeleteObject permission"), its overwrites being the
-    creating actions again. Empty where the reference gives no document of their namespace; an action the reference
-    does not list fails the generation, and so does a create-only grant mapped to no action or given no deletion."""
+    creating actions again. The overview also gives the ACL S3 creates with a resource, "a default ACL that grants the
+    resource owner full control over the resource", as the permissions its sample grants the owner (`defaultAcl`),
+    each canned ACL's grants (`canned`, `canned_acls`) and what a grant to each predefined group admits (`groups`,
+    `acl_groups`). Empty where the reference gives no document of their namespace; an action the reference does not
+    list fails the generation, and so does a create-only grant mapped to no action or given no deletion."""
     if not source:
         return {}
     documents_by_name = {document.get("Name"): document for document in documents}
@@ -1315,7 +1581,11 @@ def acl_grants(documents: list[dict], source: dict | None) -> dict:
     if not owners_only:
         raise ValueError(f"the S3 ACL overview says a {grant['permission']} grant on a {grant['on']} allows its owners "
                          f"deletions, for which the vendored file names no action")
-    return {"permissions": permissions, "newObjectsOnly": new_objects_only, "ownersOnly": sorted(owners_only)}
+    kinds = sorted({on for columns in source["aclPermissions"].values() for on in columns})
+    groups = acl_groups(source["predefinedGroups"])
+    return {"permissions": permissions, "newObjectsOnly": new_objects_only, "ownersOnly": sorted(owners_only),
+            "defaultAcl": [{"owner": "", "permissions": source["defaultAcl"]["owner"]}],
+            "canned": canned_acls(source["cannedAcls"], set(permissions), kinds, groups), "groups": groups}
 
 
 def load_service_principal_grants(source: Path = SERVICE_PRINCIPAL_GRANTS) -> dict | None:
@@ -1690,6 +1960,13 @@ def load_ses_deed_permissions(source: Path = SES_DEED_PERMISSIONS) -> dict:
     """The vendored Amazon SES developer guide's sentences on what creating a replica identity with DEED needs beside
     its own action. The file is required: without it a replica identity would take a parent identity's signing key
     whatever its caller's policies say of the replication."""
+    return json.loads(source.read_text(encoding="utf-8"))
+
+
+def load_dynamodb_global_tables_permissions(source: Path = DYNAMODB_GLOBAL_TABLES_PERMISSIONS) -> dict:
+    """The vendored DynamoDB developer guide's sentences on what each operation on a global table needs, and where. The
+    file is required: without it a replica added in another Region would need nothing there but the one action
+    botocore says its request invokes."""
     return json.loads(source.read_text(encoding="utf-8"))
 
 
@@ -4054,17 +4331,19 @@ def missing_object(documents: list[dict], permissions: dict | None,
     return {namespace: dict(sorted(operations.items())) for namespace, operations in sorted(found.items())}
 
 
-def copy_source(documents: list[dict], page: dict | None) -> dict[str, dict[str, dict[str, str]]]:
+def copy_source(documents: list[dict], page: dict | None,
+                vendored: dict[str, dict] | None = None) -> dict[str, dict[str, dict[str, str]]]:
     """The read each S3 operation that copies an object needs on its source, from the S3 user guide's Either row
     (`page`, `load_s3_required`) whose sentences say the copy reads "from the source bucket": "Required if you want to
     copy an object from the source bucket without specifying versionId in the request" for `without`, the action of a
     copy of the source's current version, and "... a specific version of an object from the source bucket by specifying
     versionId in the request" for `with`, that of a copy naming one. A row naming the source in one sentence and not the
     other, or giving no such choice, or an action or operation the Service Reference does not list, fails the
-    generation. Without the S3 reference document there is none."""
+    generation. Without the S3 reference document there is none. Each namespace's vendored pages
+    (`load_vendored_operation_sources`) give theirs too (`vendored_copy_sources`)."""
     reference = next((document for document in documents if document.get("Name") == "s3"), None)
     if reference is None:
-        return {}
+        return vendored_copy_sources(documents, vendored or {})
     listed = {action.get("Name") for action in reference.get("Actions") or []}
     operations = {operation.get("Name") for operation in reference.get("Operations") or []}
     found: dict[str, dict[str, str]] = {}
@@ -4084,7 +4363,39 @@ def copy_source(documents: list[dict], page: dict | None) -> dict[str, dict[str,
             raise ValueError(f"the S3 user guide gives s3:{head.group(1)} the source reads {choice}, but the Service "
                              f"Reference does not list {unlisted or 'the operation'}")
         found[head.group(1)] = {"without": choice["without"], "with": choice["with"]}
-    return {"s3": dict(sorted(found.items()))} if found else {}
+    return {**({"s3": dict(sorted(found.items()))} if found else {}),
+            **vendored_copy_sources(documents, vendored or {})}
+
+
+def vendored_copy_sources(documents: list[dict], vendored: dict[str, dict]) -> dict[str, dict[str, dict[str, str]]]:
+    """The read each operation copying an object needs on its source, as a namespace's vendored pages
+    (`VENDORED_OPERATION_SOURCES`) say it: an operation whose page says the copy needs an action on its source ("If the
+    source object that you want to copy is in a directory bucket, you must have the s3express:CreateSession permission
+    in the Action element of a policy to read the object"). The page names the one action whatever version the copy
+    names, so it is both `without` and `with`. Without the namespace's document there is none; an operation the document
+    does not list, or whose page names several actions on its source, is refused."""
+    listed = {document.get("Name"): {operation.get("Name") for operation in document.get("Operations") or []}
+              for document in documents}
+    found: dict[str, dict[str, dict[str, str]]] = {}
+    for namespace, source in sorted(vendored.items()):
+        if namespace not in listed:
+            continue
+        reads: dict[str, set[str]] = {}
+        for entry in source.get("permissions") or []:
+            if entry.get("copy") == "source":
+                reads.setdefault(entry["operation"], set()).add(entry["action"])
+        for operation, actions in sorted(reads.items()):
+            if len(actions) != 1 or operation not in listed[namespace]:
+                raise ValueError(f"{namespace}'s vendored pages give {operation} the source reads {sorted(actions)}, "
+                                 f"which is not one action of an operation its document lists")
+            action = next(iter(actions))
+            found.setdefault(namespace, {})[operation] = {"without": action, "with": action}
+    return found
+
+
+def load_vendored_operation_sources(sources: dict[str, Path] = VENDORED_OPERATION_SOURCES) -> dict[str, dict]:
+    """Each namespace's vendored pages (`VENDORED_OPERATION_SOURCES`), as `with_vendored_operations` reads them."""
+    return {namespace: json.loads(path.read_text(encoding="utf-8")) for namespace, path in sources.items()}
 
 
 def governance_bypass(documents: list[dict], page: dict | None, permissions: dict | None,
@@ -5394,7 +5705,8 @@ def companions(documents: list[dict], page: dict | None,
                renamed: dict[str, dict[str, str]] | None = None,
                refusals: dict | None = None, data_api: dict | None = None,
                overrides: dict | None = None, deed: dict | None = None,
-               vended: dict | None = None, secret_keys: dict | None = None) -> dict[str, dict[str, list[dict]]]:
+               vended: dict | None = None, secret_keys: dict | None = None,
+               global_tables: dict | None = None) -> dict[str, dict[str, list[dict]]]:
     """The actions an operation needs beside its own only when it sets a value, from the IAM user guide's page on source
     identity (`page`, `load_source_identity`): for each operation the page names the request member passing the value
     in, the action the page says setting one needs, where the reference lists it among the operation's actions, with
@@ -5426,6 +5738,9 @@ def companions(documents: list[dict], page: dict | None,
     the one a request creating a replica identity with DEED needs (`deed`, `SES_DEED_PERMISSIONS`,
     `ses_deed_companions`). And the read of a secret botocore says a structure of the request needs, with the request to
     AWS KMS that read makes (`secret_keys`, `SECRETSMANAGER_KMS_PERMISSIONS`, `secret_and_key_companions`).
+    And the actions a request needs in a Region a member of it names, from botocore's documentation of the action it
+    invokes there and the DynamoDB developer guide's global tables security pages (`global_tables`,
+    `DYNAMODB_GLOBAL_TABLES_PERMISSIONS`, `destination_region_companions`).
     And the actions botocore's documentation of an operation says it needs, for a member or on every request
     (`documented_companions`), those the operation is not itself checked as, and those a request asks for by a
     boolean member named after them, where it sets it to true (`member_flag_companions`). Each request is read in
@@ -5451,7 +5766,8 @@ def companions(documents: list[dict], page: dict | None,
                                   *vended_log_companions(documents, vended, models).items(),
                                   *secret_and_key_companions(documents, secret_keys, models).items(),
                                   *ses_override_companions(documents, overrides, models).items(),
-                                  *ses_deed_companions(documents, deed, None, models).items()]:
+                                  *ses_deed_companions(documents, deed, None, models).items(),
+                                  *destination_region_companions(documents, global_tables, models).items()]:
         for operation, needed in operations.items():
             found.setdefault(namespace, {}).setdefault(operation, []).extend(needed)
     for reading in (documented_companions, member_flag_companions):
@@ -5663,6 +5979,88 @@ REQUIRED_TO_RE = re.compile(r"(?:^|\. )(?P<action>[A-Z][A-Za-z]+) permission is 
 REQUIRES_ALL_RE = re.compile(r"This API operation requires the following IAM permissions:\s*(?:</p>)?\s*"
                              r"<ul>(?P<list>.*?)</ul>", re.S)
 REQUIRES_ITEM_RE = re.compile(r"<li>(?P<item>.*?)</li>", re.S)
+# botocore's documentation of a structure of a request saying what one of its members asks for invokes an action in
+# another Region (`destination_region_companions`: DynamoDB's ReplicationGroupUpdate, "A new replica to be added to an
+# existing regional table or global table. This request invokes the CreateTableReplica action in the destination
+# Region."), and the name of a member naming the Region what it holds is in (`RegionName`).
+DESTINATION_REGION_RE = re.compile(r"\b(?:This|The) request invokes the (?P<action>[A-Z][A-Za-z0-9]+) action in the "
+                                   r"destination Region\b")
+REGION_MEMBER_RE = re.compile(r"(?:^|[a-z])Region(?:Name)?$")
+
+
+def _request_structures(shapes: dict, spec: dict):
+    """Each structure of the operation's request below its top level, as (its path, a companion's member reads it, a
+    list's entries `*`, and its shape), each sent in the body; a structure holding itself is read once on a path."""
+    def below(shape_name: str, path: str, seen: tuple[str, ...]):
+        shape = shapes[shape_name]
+        if shape["type"] == "list":
+            yield from below(shape["member"]["shape"], f"{path}.*", seen)
+        elif shape["type"] == "structure" and shape_name not in seen:
+            yield path, shape
+            for field, held in (shape.get("members") or {}).items():
+                if held.get("location") is None:
+                    yield from below(held["shape"], f"{path}.{field}", (*seen, shape_name))
+
+    for field, held in (shapes[spec["input"]["shape"]].get("members") or {}).items():
+        if held.get("location") is None:
+            yield from below(held["shape"], field, ())
+
+
+def destination_region_companions(documents: list[dict], source: dict | None,
+                                  models: dict[str, dict] | None = None) -> dict[str, dict[str, list[dict]]]:
+    """The actions an operation needs in a Region a member of its request names, beside the one it is called in: for
+    each structure of the request whose botocore documentation says the request of one of its members invokes an action
+    in the destination Region (DynamoDB's ReplicationGroupUpdate, "A new replica to be added to an existing regional
+    table or global table. This request invokes the CreateTableReplica action in the destination Region."), the member
+    whose name begins the action's (`Create`) and its one member naming a Region (`RegionName`, "The Region where the
+    new replica will be created"). The action is checked on the operation's own resources of its types in each Region
+    the request gives that member, the value being the Region itself (`namesRegion`), whichever Region it is, where the
+    reference lists the action for the operation, its own action included (a replica's update "invokes the UpdateTable
+    action in the destination Region"). Each other action of the namespace a vendored page lists beside an action so
+    invoked other than the operation's own is needed there too, where the reference lists it for the operation
+    (`source`, `DYNAMODB_GLOBAL_TABLES_PERMISSIONS`: "You must have the following permissions on the table resource in
+    the Regions for the replicas to be added: dynamodb:CreateTable, dynamodb:CreateTableReplica, dynamodb:Query, ..."):
+    the operation's own action is needed where it is called as well, and the pages list it alone for that. An action
+    the reference does not list for the operation is not checked: it lists DeleteTableReplica, which a replica's
+    deletion invokes, for none. A sentence naming no member of its structure, or more than one, or a member with no
+    one member naming a Region, fails the generation: botocore's documentation or its model changed."""
+    requirements = [requirement for page in (source or {}).get("pages", []) for requirement in page["requirements"]]
+    found: dict[str, dict[str, list[dict]]] = {}
+    for namespace, actions, name, listed, requests in _extra_requests(documents, models):
+        allowed = {*listed, name}
+        needed: list[dict] = []
+        for shapes, spec in requests:
+            for path, structure in _request_structures(shapes, spec):
+                members = structure.get("members") or {}
+                for sentence in DESTINATION_REGION_RE.finditer(_plain(structure.get("documentation") or "")):
+                    invoked = sentence["action"]
+                    said = (f"botocore's documentation of {namespace}:{name} says a request at {path} invokes "
+                            f"{invoked} in the destination Region")
+                    asking = [member for member in members if invoked.startswith(member)]
+                    if len(asking) != 1:
+                        raise ValueError(f"{said}, by {len(asking)} members of its structure, not one")
+                    naming = [field for field, member
+                              in (shapes[members[asking[0]]["shape"]].get("members") or {}).items()
+                              if REGION_MEMBER_RE.search(field) and shapes[member["shape"]]["type"] == "string"]
+                    if len(naming) != 1:
+                        raise ValueError(f"{said}, by its {asking[0]}, which has {len(naming)} members naming a "
+                                         f"Region, not one")
+                    member = f"{path}.{asking[0]}.{naming[0]}"
+                    beside = [] if invoked == name else [
+                        action.split(":", 1)[1] for requirement in requirements
+                        if f"{namespace}:{invoked}" in requirement["actions"] for action in requirement["actions"]
+                        if action.split(":", 1)[0] == namespace and action != f"{namespace}:{invoked}"]
+                    for action in [invoked, *beside]:
+                        types = _own_types(actions, action, name)[1]
+                        if action not in allowed or not types or _tagging(actions, action) \
+                                or any(companion["action"] == f"{namespace}:{action}"
+                                       and companion["member"] == member for companion in needed):
+                            continue
+                        needed.append({"action": f"{namespace}:{action}", "member": member, "namesRegion": True,
+                                       "types": types, "keys": {}, "callerPolicyWhenChained": False})
+        if needed:
+            found.setdefault(namespace, {})[name] = needed
+    return found
 
 
 def _plain(html: str) -> str:
@@ -5847,7 +6245,8 @@ def vendored_companions(documents: list[dict], source_identity: dict | None, req
         refusals=load_refusals(INSTANCE_SCHEDULER_PERMISSIONS),
         data_api=load_rds_data_secret_permissions(), overrides=load_ses_override_permissions(),
         deed=load_ses_deed_permissions(), vended=load_vended_log_delivery_permissions(),
-        secret_keys=load_secretsmanager_kms_permissions())
+        secret_keys=load_secretsmanager_kms_permissions(),
+        global_tables=load_dynamodb_global_tables_permissions())
 
 
 def _required_permission_companions(documents: list[dict], source: dict | None,
@@ -6219,7 +6618,7 @@ def build(documents: list[dict], provenance: str, routed: list[str],
         "conditionallyRequired": conditionally_required(documents, page),
         "governanceBypass": governance_bypass(documents, page, load_s3_api_permissions()),
         "missingObject": missing_object(documents, load_s3_api_permissions()),
-        "copySource": copy_source(documents, page),
+        "copySource": copy_source(documents, page, load_vendored_operation_sources()),
         "ownerAccount": owner_account(documents),
         "anonymousRefused": anonymous_refused(documents),
         "defaultKmsKey": default_kms_key(),
@@ -7096,6 +7495,15 @@ def _companion_source_holds(namespace: str, companion: dict) -> bool:
             and isinstance(types, list) and bool(types) and types == sorted(set(types)) \
             and all(isinstance(kind, str) and RESOURCE_TYPE_RE.fullmatch(kind) for kind in types) \
             and _companion_keys_hold(companion["keys"])
+    # Or one whose member's value is the Region itself, whichever it is (`namesRegion`): a DynamoDB UpdateTable adding a
+    # replica needs dynamodb:CreateTableReplica on the table in the Region its replica's RegionName gives.
+    if fields == {"member", "namesRegion", "types", "keys"}:
+        types = companion["types"]
+        return companion["namesRegion"] is True and bool(COMPANION_MEMBER_RE.match(str(companion["member"]))) \
+            and "." in str(companion["member"]) \
+            and isinstance(types, list) and bool(types) and types == sorted(set(types)) \
+            and all(isinstance(kind, str) and RESOURCE_TYPE_RE.fullmatch(kind) for kind in types) \
+            and _companion_keys_hold(companion["keys"])
     # And the action may have its own service make a request of another as the caller (`forwarded`), on what the record
     # of the resource holds: reading the secret of a subscription filter's OTLP endpoint needs kms:Decrypt on its key.
     if fields - {"forwarded"} == {"member", "on", "types"}:
@@ -7373,16 +7781,20 @@ def main(argv: list[str] | None = None) -> int:
             s3_api_permissions = load_s3_api_permissions()
             s3tables_required_permissions = load_required_permissions(S3TABLES_REQUIRED_PERMISSIONS)
             dynamodb_required_permissions = load_required_permissions(DYNAMODB_REQUIRED_PERMISSIONS)
+            dynamodb_global_tables_permissions = load_dynamodb_global_tables_permissions()
             stepfunctions_version_permissions = load_required_permissions(STEPFUNCTIONS_VERSION_PERMISSIONS)
             encryption_context = load_s3_encryption_context()
             post_object_permissions = load_s3_post_object_permissions()
             principal_grants = load_service_principal_grants()
             if args.source_dir is None:
                 import fetch_apigateway_authorization
+                import fetch_dynamodb_global_tables_permissions
                 import fetch_dynamodb_required_permissions
                 import fetch_s3_api_permissions
                 import fetch_s3_encryption_context
+                import fetch_s3_object_lambda
                 import fetch_s3_post_object_permissions
+                import fetch_s3express_permissions
                 import fetch_s3tables_required_permissions
                 import fetch_service_principal_grants
                 import fetch_stepfunctions_version_permissions
@@ -7396,8 +7808,19 @@ def main(argv: list[str] | None = None) -> int:
                     (S3TABLES_REQUIRED_PERMISSIONS, s3tables_required_permissions,
                      fetch_s3tables_required_permissions, lambda: (fetch_s3tables_required_permissions.fetch_all(),),
                      "S3 Tables API reference"),
+                    (VENDORED_OPERATION_SOURCES["s3express"], load_vendored_operation_sources()["s3express"],
+                     fetch_s3express_permissions, fetch_s3express_permissions.fetch_all,
+                     "S3 user guide and API reference"),
+                    (LISTED_OPERATION_SOURCES["s3-object-lambda"],
+                     load_vendored_operation_sources(LISTED_OPERATION_SOURCES)["s3-object-lambda"],
+                     fetch_s3_object_lambda, lambda: (fetch_s3_object_lambda.fetch_all(),),
+                     "Service Authorization Reference and S3 user guide"),
                     (DYNAMODB_REQUIRED_PERMISSIONS, dynamodb_required_permissions, fetch_dynamodb_required_permissions,
                      lambda: (fetch_dynamodb_required_permissions.fetch_all(),), "Amazon DynamoDB API reference"),
+                    (DYNAMODB_GLOBAL_TABLES_PERMISSIONS, dynamodb_global_tables_permissions,
+                     fetch_dynamodb_global_tables_permissions,
+                     lambda: (fetch_dynamodb_global_tables_permissions.fetch_all(),),
+                     "Amazon DynamoDB developer guide"),
                     (STEPFUNCTIONS_VERSION_PERMISSIONS, stepfunctions_version_permissions,
                      fetch_stepfunctions_version_permissions, fetch_stepfunctions_version_permissions.fetch_all,
                      "Step Functions developer guide and the AWS evaluation suite"),
@@ -7702,7 +8125,7 @@ def main(argv: list[str] | None = None) -> int:
                     "conditionallyRequired": conditionally_required(documents, page),
                     "governanceBypass": governance_bypass(documents, page, s3_api_permissions),
                     "missingObject": missing_object(documents, s3_api_permissions),
-                    "copySource": copy_source(documents, page),
+                    "copySource": copy_source(documents, page, load_vendored_operation_sources()),
                     "ownerAccount": owner_account(documents),
                     "anonymousRefused": anonymous_refused(documents),
                     "defaultKmsKey": default_kms_key(encryption_context),

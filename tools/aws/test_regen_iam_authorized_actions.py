@@ -3410,9 +3410,47 @@ def test_the_vendored_post_object_source_serves_a_post_as_put_object():
     assert r.post_object_fields(documents, source) == "s3:PutObject"
 
 
+ALL_USERS = "http://acs.amazonaws.com/groups/global/AllUsers"
+AUTHENTICATED_USERS = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"
+LOG_DELIVERY = "http://acs.amazonaws.com/groups/s3/LogDelivery"
 ACL_GRANTS_SOURCE = {**POST_OBJECT_SOURCE, "newObjectsOnly": {
     "permission": "WRITE", "on": "bucket", "sentence": "Allows grantee to create new objects",
-    "deletions": {"sentence": "To delete an object", "actions": ["s3:DeleteObject"]}}}
+    "deletions": {"sentence": "To delete an object", "actions": ["s3:DeleteObject"]}},
+    "defaultAcl": {"sentence": "When you create a bucket or an object, Amazon S3 creates a default ACL",
+                   "owner": ["WRITE"]},
+    "cannedAcls": {"sentence": "it adds the predefined grants to the ACL of the resource.", "rows": [
+        {"acl": "public-read", "appliesTo": "Bucket and object",
+         "permissions": ["Owner gets WRITE.", "The AllUsers group (see Who is a grantee?) gets READ access."]},
+        {"acl": "aws-exec-read", "appliesTo": "Bucket and object",
+         "permissions": ["Owner gets WRITE.",
+                         "Amazon EC2 gets READ access to GET an Amazon Machine Image (AMI) bundle from Amazon S3."]},
+        {"acl": "bucket-owner-full-control", "appliesTo": "Object",
+         "permissions": ["Both the object owner and the bucket owner get WRITE over the object.",
+                         "If you specify this canned ACL when creating a bucket, Amazon S3 ignores it."]},
+        {"acl": "log-delivery-write", "appliesTo": "Bucket ",
+         "permissions": ["The LogDelivery group gets WRITE and READ permissions on the bucket."]}]},
+    "predefinedGroups": {"sentence": "Amazon S3 provides the following predefined groups:", "groups": [
+        {"group": "Authenticated Users group", "uri": AUTHENTICATED_USERS,
+         "sentences": ["This group represents all AWS accounts.",
+                       "However, all requests must be signed (authenticated)."]},
+        {"group": "All Users group", "uri": ALL_USERS,
+         "sentences": ["The requests can be signed (authenticated) or unsigned (anonymous)."]},
+        {"group": "Log Delivery group", "uri": LOG_DELIVERY,
+         "sentences": ["WRITE permission on a bucket enables this group to write server access logs to the bucket."]}]}}
+ACL_GRANTS_READ = {
+    "defaultAcl": [{"owner": "", "permissions": ["WRITE"]}],
+    "canned": {"public-read": {"on": ["bucket", "object"], "grants": [{"owner": "", "permissions": ["WRITE"]},
+                                                                      {"group": ALL_USERS, "permissions": ["READ"]}]},
+               "aws-exec-read": {"on": ["bucket", "object"],
+                                 "grants": [{"owner": "", "permissions": ["WRITE"]},
+                                            {"named": "Amazon EC2", "permissions": ["READ"]}]},
+               "bucket-owner-full-control": {"on": ["object"],
+                                             "grants": [{"owner": "object", "permissions": ["WRITE"]},
+                                                        {"owner": "bucket", "permissions": ["WRITE"]}],
+                                             "ignoredCreating": ["bucket"]},
+               "log-delivery-write": {"on": ["bucket"],
+                                      "grants": [{"group": LOG_DELIVERY, "permissions": ["WRITE", "READ"]}]}},
+    "groups": {ALL_USERS: {"unsigned": True}, AUTHENTICATED_USERS: {"unsigned": False}, LOG_DELIVERY: {}}}
 ACL_GRANTS_DOCUMENTS = [{"Name": "s3", "Actions": [{"Name": "PutObject"}, {"Name": "ListBucket"},
                                                    {"Name": "GetObject"}, {"Name": "DeleteObject"}],
                          "Operations": []}]
@@ -3422,7 +3460,7 @@ def test_an_acl_grant_admits_the_actions_its_permission_maps_to_and_writes_new_o
     found = r.acl_grants(ACL_GRANTS_DOCUMENTS, ACL_GRANTS_SOURCE)
     assert found == {"permissions": {"READ": {"bucket": ["s3:ListBucket"], "object": ["s3:GetObject"]},
                                      "WRITE": {"bucket": ["s3:PutObject"], "object": []}},
-                     "newObjectsOnly": ["s3:PutObject"], "ownersOnly": ["s3:DeleteObject"]}
+                     "newObjectsOnly": ["s3:PutObject"], "ownersOnly": ["s3:DeleteObject"], **ACL_GRANTS_READ}
     document = anchored()
     document["aclGrants"] = found
     assert r.validate(document, []) == []
@@ -3433,6 +3471,71 @@ def test_an_acl_grant_admits_the_actions_its_permission_maps_to_and_writes_new_o
     document["aclGrants"] = {key: value for key, value in found.items() if key != "ownersOnly"}
     assert any("aclGrants" in problem for problem in r.validate(document, []))
     assert r.acl_grants([{"Name": "sqs", "Actions": [], "Operations": []}], ACL_GRANTS_SOURCE) == {}
+
+
+def test_a_default_or_canned_acl_grant_not_one_grantee_given_mapped_permissions_is_not_well_formed():
+    found = r.acl_grants(ACL_GRANTS_DOCUMENTS, ACL_GRANTS_SOURCE)
+    document = anchored()
+    for broken in ({**found, "defaultAcl": []},
+                   {**found, "defaultAcl": [{"owner": "", "permissions": ["OWN"]}]},
+                   {**found, "defaultAcl": [{"owner": "", "group": ALL_USERS, "permissions": ["READ"]}]},
+                   {**found, "canned": {"private": {"on": ["bucket"], "grants": [{"group": "elsewhere",
+                                                                                  "permissions": ["READ"]}]}}},
+                   {**found, "canned": {"private": {"on": ["account"], "grants": found["defaultAcl"]}}},
+                   {**found, "groups": {ALL_USERS: {"unsigned": "yes"}}},
+                   {**found, "canned": {"private": {"on": ["bucket"], "grants": found["defaultAcl"],
+                                                    "ignoredCreating": "bucket"}}},
+                   {key: value for key, value in found.items() if key != "groups"}):
+        document["aclGrants"] = broken
+        assert any("aclGrants" in problem for problem in r.validate(document, [])), broken
+
+
+def test_a_predefined_group_admits_an_unsigned_request_only_where_its_sentences_say_it_can_be_unsigned():
+    assert r.acl_groups(ACL_GRANTS_SOURCE["predefinedGroups"]) == ACL_GRANTS_READ["groups"]
+    said = {"groups": [{"group": "Twice group", "uri": "urn:twice",
+                        "sentences": ["All requests must be signed (authenticated).",
+                                      "The requests can be signed (authenticated) or unsigned (anonymous)."]}]}
+    with pytest.raises(ValueError, match="says 2 times what requests a grant to the Twice group admits"):
+        r.acl_groups(said)
+
+
+@pytest.mark.parametrize("uri, unsaid", [(ALL_USERS, "unsigned"), (AUTHENTICATED_USERS, "only signed")])
+def test_predefined_groups_none_of_which_reads_as_admitting_unsigned_or_only_signed_requests_are_refused(uri, unsaid):
+    groups = [{**group, "sentences": [sentence.replace("requests", "calls") for sentence in group["sentences"]]}
+              if group["uri"] == uri else group for group in ACL_GRANTS_SOURCE["predefinedGroups"]["groups"]]
+    with pytest.raises(ValueError, match=f"admits {unsaid} requests"):
+        r.acl_groups({**ACL_GRANTS_SOURCE["predefinedGroups"], "groups": groups})
+
+
+@pytest.mark.parametrize("row, message", [
+    ({"acl": "x", "appliesTo": "Object", "permissions": ["Owner gets OWN."]}, "does not map to access policy"),
+    ({"acl": "x", "appliesTo": "Object", "permissions": ["The Nobody group gets READ."]}, "which 0 predefined groups"),
+    ({"acl": "x", "appliesTo": "Account", "permissions": ["Owner gets READ."]}, r"applies to \[\]"),
+    ({"acl": "x", "appliesTo": "Object", "permissions": ["Nobody is granted anything."]}, r"adds \[\]"),
+    ({"acl": "x", "appliesTo": "Object",
+      "permissions": ["Owner gets WRITE.", "The AllUsers group is given READ access."]},
+     r"names \['READ'\] in .* which reads as no grant"),
+])
+def test_a_canned_acl_granting_an_unmapped_permission_or_an_unknown_group_or_nothing_is_refused(row, message):
+    groups = r.acl_groups(ACL_GRANTS_SOURCE["predefinedGroups"])
+    with pytest.raises(ValueError, match=message):
+        r.canned_acls({"rows": [row]}, {"READ", "WRITE"}, ["bucket", "object"], groups)
+
+
+def test_the_vendored_canned_acls_grant_as_the_overview_table_says():
+    grants = r.load_s3_post_object_permissions()
+    names = sorted({action.split(":")[1] for columns in grants["aclPermissions"].values()
+                    for actions in columns.values() for action in actions})
+    documents = [{"Name": "s3", "Actions": [{"Name": name} for name in names + ["DeleteObject"]], "Operations": []}]
+    found = r.acl_grants(documents, grants)
+    assert found["defaultAcl"] == [{"owner": "", "permissions": ["FULL_CONTROL"]}]
+    assert found["canned"]["public-read-write"]["grants"][1] == {"group": ALL_USERS, "permissions": ["READ", "WRITE"]}
+    assert found["canned"]["bucket-owner-read"] == {
+        "on": ["object"], "grants": [{"owner": "object", "permissions": ["FULL_CONTROL"]},
+                                     {"owner": "bucket", "permissions": ["READ"]}], "ignoredCreating": ["bucket"]}
+    assert found["canned"]["log-delivery-write"]["grants"] == [{"group": LOG_DELIVERY,
+                                                                "permissions": ["WRITE", "READ_ACP"]}]
+    assert found["groups"] == ACL_GRANTS_READ["groups"]
 
 
 def test_an_acl_grant_naming_an_unlisted_action_or_a_create_only_grant_mapped_to_nothing_is_refused():
@@ -6372,6 +6475,108 @@ def test_a_deed_page_the_reference_or_botocore_no_longer_agrees_with_fails_the_g
         r.ses_deed_companions(documents, source, DEED_PARTITIONS, models or deed_models())
 
 
+DYNAMODB_TABLES = {"Name": "dynamodb", "Operations": [
+    {"Name": "UpdateTable", "SDK": [{"Name": "dynamodb"}], "AuthorizedActions": [
+        {"Service": "dynamodb", "Name": name}
+        for name in ("CreateTable", "CreateTableReplica", "DescribeTable", "Query", "UpdateTable")]}],
+    "Actions": [{"Name": name, "Resources": [{"Name": "table"}]}
+                for name in ("CreateTable", "CreateTableReplica", "DeleteTable", "DeleteTableReplica", "DescribeTable",
+                             "Query", "UpdateTable")],
+    "Resources": [{"Name": "table",
+                   "ARNFormats": ["arn:${Partition}:dynamodb:${Region}:${Account}:table/${TableName}"]}]}
+# botocore's ReplicationGroupUpdate, as it documents what each of its members asks for.
+REPLICA_UPDATE_DOCUMENTATION = (
+    "<p>Represents one of the following:</p> <ul> <li> <p>A new replica to be added to an existing regional table or "
+    "global table. This request invokes the <code>CreateTableReplica</code> action in the destination Region.</p> "
+    "</li> <li> <p>New parameters for an existing replica. This request invokes the <code>UpdateTable</code> action "
+    "in the destination Region.</p> </li> <li> <p>An existing replica to be deleted. The request invokes the "
+    "<code>DeleteTableReplica</code> action in the destination Region, deleting the replica and all if its items in "
+    "the destination Region.</p> </li> </ul>")
+
+
+def replica_models(documentation: str = REPLICA_UPDATE_DOCUMENTATION, region: str = "RegionName") -> dict:
+    """botocore's dynamodb UpdateTable, naming its table and the replicas it adds, updates and deletes."""
+    def member_action(name: str) -> dict:
+        return {"type": "structure", "documentation": f"<p>Represents a replica to be {name}.</p>",
+                "members": {region: {"shape": "RegionName"}}}
+    return {"dynamodb": {"operations": {"UpdateTable": {"input": {"shape": "UpdateTableInput"}}}, "shapes": {
+        "UpdateTableInput": {"type": "structure", "members": {
+            "TableName": {"shape": "TableArn"}, "ReplicaUpdates": {"shape": "ReplicationGroupUpdateList"}}},
+        "TableArn": {"type": "string"}, "RegionName": {"type": "string"},
+        "ReplicationGroupUpdateList": {"type": "list", "member": {"shape": "ReplicationGroupUpdate"}},
+        "ReplicationGroupUpdate": {"type": "structure", "documentation": documentation, "members": {
+            "Create": {"shape": "CreateReplicationGroupMemberAction"},
+            "Update": {"shape": "UpdateReplicationGroupMemberAction"},
+            "Delete": {"shape": "DeleteReplicationGroupMemberAction"}}},
+        "CreateReplicationGroupMemberAction": member_action("created"),
+        "UpdateReplicationGroupMemberAction": member_action("updated"),
+        "DeleteReplicationGroupMemberAction": member_action("deleted")}}}
+
+
+def global_tables_source(*lists: list[str]) -> dict:
+    """The pages' requirements as tools/aws/fetch_dynamodb_global_tables_permissions.py copies them, one per list."""
+    return {"pages": [{"page": "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/globaltables.html",
+                       "requirements": [{"section": "Permissions", "text": "You must have the following permissions:",
+                                         "code": [], "actions": [f"dynamodb:{name}" for name in names]}
+                                        for names in lists]}]}
+
+
+def replica_companion(action: str, member: str) -> dict:
+    return {"action": f"dynamodb:{action}", "member": f"ReplicaUpdates.*.{member}.RegionName", "namesRegion": True,
+            "types": ["table"], "keys": {}, "callerPolicyWhenChained": False}
+
+
+def test_a_replica_in_another_region_needs_there_its_invoked_action_and_those_the_pages_list_beside_it():
+    source = global_tables_source(["CreateTable", "CreateTableReplica", "Query"], ["UpdateTable", "DescribeTable"],
+                                  ["DeleteTable", "DeleteTableReplica"])
+    assert r.destination_region_companions([DYNAMODB_TABLES], source, replica_models()) == {
+        "dynamodb": {"UpdateTable": [
+            replica_companion("CreateTableReplica", "Create"), replica_companion("CreateTable", "Create"),
+            replica_companion("Query", "Create"),
+            # The operation's own action, which the pages list with what it needs where it is called, joins nothing.
+            replica_companion("UpdateTable", "Update")]}}
+    # Without the pages, each replica needs the action botocore says its request invokes; one the reference lists
+    # for no operation, as DeleteTableReplica, is not checked.
+    assert r.destination_region_companions([DYNAMODB_TABLES], None, replica_models()) == {
+        "dynamodb": {"UpdateTable": [replica_companion("CreateTableReplica", "Create"),
+                                     replica_companion("UpdateTable", "Update")]}}
+    assert r.destination_region_companions([RDS_DATA], source, replica_models()) == {}
+    assert all(r._companion_source_holds("dynamodb", companion) for companion in r.destination_region_companions(
+        [DYNAMODB_TABLES], source, replica_models())["dynamodb"]["UpdateTable"])
+
+
+@pytest.mark.parametrize("change", [
+    {"namesRegion": False}, {"member": "RegionName"}, {"types": []}, {"keys": {"dynamodb:Attributes": {}}},
+    {"regions": {"eu-west-1": "eu-west-1"}},
+])
+def test_a_companion_in_the_region_its_member_names_is_refused_unless_its_member_is_a_path_to_the_region(change):
+    assert r._companion_source_holds("dynamodb", replica_companion("CreateTableReplica", "Create"))
+    assert not r._companion_source_holds("dynamodb", {**replica_companion("CreateTableReplica", "Create"), **change})
+
+
+@pytest.mark.parametrize("models, message", [
+    (replica_models(REPLICA_UPDATE_DOCUMENTATION.replace("CreateTableReplica", "RestoreTableReplica")),
+     "by 0 members of its structure"),
+    (replica_models(region="Location"), "by its Create, which has 0 members naming a Region"),
+])
+def test_a_destination_region_botocore_no_longer_places_fails_the_generation(models, message):
+    with pytest.raises(ValueError, match=message):
+        r.destination_region_companions([DYNAMODB_TABLES], None, models)
+
+
+def test_the_vendored_pages_and_botocore_give_a_replica_update_its_actions_in_the_replicas_region():
+    companions = json.loads(r.OUTPUT.read_text())["companions"]["dynamodb"]["UpdateTable"]
+    placed = {(companion["action"], companion["member"]) for companion in companions if companion.get("namesRegion")}
+    created = {"CreateTable", "CreateTableReplica", "Query", "Scan", "UpdateItem", "PutItem", "GetItem", "DeleteItem",
+               "BatchWriteItem"}
+    assert placed == {(f"dynamodb:{action}", "ReplicaUpdates.*.Create.RegionName") for action in created} | {
+        ("dynamodb:UpdateTable", "ReplicaUpdates.*.Update.RegionName")}
+    assert all(r._companion_source_holds("dynamodb", companion) for companion in companions)
+    lists = [requirement["actions"] for page in r.load_dynamodb_global_tables_permissions()["pages"]
+             for requirement in page["requirements"]]
+    assert {f"dynamodb:{action}" for action in created} in [set(listed) for listed in lists]
+
+
 # The MWAA user guide's and the AWS KMS developer guide's pages, as tools/aws/fetch_mwaa_kms_permissions.py copies them.
 MWAA_KMS = {
     "caller": {"actions": ["kms:DescribeKey", "kms:ListGrants", "kms:CreateGrant", "kms:ReEncrypt*"]},
@@ -6435,3 +6640,148 @@ def _granting(**members):
 def test_mwaa_pages_the_generator_cannot_read_fail_rather_than_dropping_a_check(changed, message):
     with pytest.raises(ValueError, match=message):
         mwaa_forwarded(**changed)
+
+
+S3EXPRESS_PAGES = {
+    "table": [{"operation": "PutObject", "endpoint": "Zonal", "action": "s3express:CreateSession",
+               "crossAccount": True}],
+    "permissions": [
+        {"operation": "PutObject", "client": "s3", "action": "s3express:CreateSession", "says": "..."},
+        {"operation": "CreateBucket", "client": "s3", "action": "s3express:CreateBucket", "says": "..."},
+        {"operation": "CreateBucket", "client": "s3", "action": "s3express:TagResource", "element": "Tags",
+         "says": "..."},
+        {"operation": "DeleteBucketEncryption", "client": "s3", "action": "s3express:PutEncryptionConfiguration",
+         "says": "..."}],
+    "sameName": "When you use an action in a policy, you usually allow or deny access to the API operation with the "
+                "same name.",
+    "namesakes": {"s3express:CreateAccessPoint": ["s3control"]},
+}
+S3EXPRESS = service("s3express", {}, ["CreateSession", "CreateBucket", "TagResource", "PutEncryptionConfiguration",
+                                      "CreateAccessPoint"])
+
+
+def _vendored(document, pages, tmp_path):
+    written = tmp_path / "s3express-permissions.json"
+    written.write_text(json.dumps(pages), encoding="utf-8")
+    return r.with_vendored_operations([document], {"s3express": written})
+
+
+def test_a_namespace_listing_no_operation_takes_those_its_vendored_pages_pair_its_actions_with(tmp_path):
+    [document] = _vendored(S3EXPRESS, S3EXPRESS_PAGES, tmp_path)
+
+    listed = {operation["Name"]: ([each["Name"] for each in operation["AuthorizedActions"]],
+                                  [sdk["Name"] for sdk in operation["SDK"]]) for operation in document["Operations"]}
+    assert listed == {
+        "CreateAccessPoint": (["CreateAccessPoint"], ["s3control"]),
+        "CreateBucket": (["CreateBucket", "TagResource"], ["s3"]),
+        "DeleteBucketEncryption": (["PutEncryptionConfiguration"], ["s3"]),
+        "PutObject": (["CreateSession"], ["s3"]),
+    }
+    # Read as any namespace's: an operation authorized by one action of another name is that action.
+    assert r.authorized_actions_from([document])["s3express"] == {
+        "DeleteBucketEncryption": "s3express:PutEncryptionConfiguration", "PutObject": "s3express:CreateSession"}
+
+
+@pytest.mark.parametrize("document, pages, message", [
+    ({**S3EXPRESS, "Operations": [{"Name": "PutObject", "AuthorizedActions": []}]}, S3EXPRESS_PAGES,
+     "now lists operations for s3express"),
+    (S3EXPRESS, {**S3EXPRESS_PAGES, "namesakes": {"s3express:CreateAccessPoint": ["s3", "s3control"]}},
+     "the operations pages of \\['s3', 's3control'\\]"),
+    (S3EXPRESS, {**S3EXPRESS_PAGES, "sameName": None}, "no longer say an action is the operation of its name"),
+    (S3EXPRESS, {**S3EXPRESS_PAGES, "table": [{**S3EXPRESS_PAGES["table"][0], "operation": "HeadBucket"}]},
+     "the table gives HeadBucket s3express:CreateSession, which the pages pair with no client"),
+    (service("s3express", {}, ["CreateSession"]), S3EXPRESS_PAGES, "which the namespace does not publish"),
+])
+def test_vendored_operations_the_generator_cannot_pair_fail_rather_than_dropping_a_check(document, pages, message,
+                                                                                       tmp_path):
+    with pytest.raises(ValueError, match=message):
+        _vendored(document, pages, tmp_path)
+
+
+API = "https://docs.aws.amazon.com/AmazonS3/latest/API/"
+OBJECT_LAMBDA_PAGES = {
+    "through": [{"sentence": "Making requests through Amazon S3 Object Lambda Access Points works the same as making "
+                             "requests through other access points."}],
+    "links": {"s3-object-lambda:GetObject": API + "API_GetObject.html",
+              "s3-object-lambda:GetObjectVersion": API + "API_GetObject.html",
+              "s3-object-lambda:ListBucketVersions": API + "API_ListObjectVersions.html",
+              "s3-object-lambda:WriteGetObjectResponse": API + "API_WriteGetObjectResponse.html"},
+}
+OBJECT_LAMBDA = service("s3-object-lambda", {}, ["GetObject", "GetObjectVersion", "ListBucketVersions",
+                                                 "WriteGetObjectResponse"])
+
+
+def object_lambda_s3(**operations) -> dict:
+    """An `s3` reference document whose operations list the actions given, each of the s3 client."""
+    listed = operations or {"GetObject": ["s3:GetObject", "s3-object-lambda:GetObject"],
+                            "HeadObject": ["s3:GetObject", "s3-object-lambda:GetObject"],
+                            "ListObjectVersions": ["s3:ListBucketVersions"],
+                            "WriteGetObjectResponse": []}
+    document = service("s3", listed, ["GetObject", "ListBucketVersions"])
+    for operation in document["Operations"]:
+        operation["SDK"] = [{"Name": "s3", "Method": operation["Name"], "Package": "Boto3"}]
+    return document
+
+
+def _listed(documents, pages, tmp_path):
+    written = tmp_path / "s3-object-lambda.json"
+    written.write_text(json.dumps(pages), encoding="utf-8")
+    return r.with_listed_operations(documents, {"s3-object-lambda": written})
+
+
+def test_a_namespace_whose_requests_are_another_services_operations_takes_those_listed_and_linked(tmp_path):
+    _, document = _listed([object_lambda_s3(), OBJECT_LAMBDA], OBJECT_LAMBDA_PAGES, tmp_path)
+
+    listed = {operation["Name"]: ([each["Name"] for each in operation["AuthorizedActions"]],
+                                  [sdk["Name"] for sdk in operation["SDK"]]) for operation in document["Operations"]}
+    # The s3 document's listing first; a link adds an operation no listing pairs, and one to the page of an
+    # operation the listing pairs with another action (GetObjectVersion's) is left out.
+    assert listed == {"GetObject": (["GetObject"], ["s3"]), "HeadObject": (["GetObject"], ["s3"]),
+                      "ListObjectVersions": (["ListBucketVersions"], ["s3"]),
+                      "WriteGetObjectResponse": (["WriteGetObjectResponse"], ["s3"])}
+    assert r.authorized_actions_from([document])["s3-object-lambda"] == {
+        "HeadObject": "s3-object-lambda:GetObject", "ListObjectVersions": "s3-object-lambda:ListBucketVersions"}
+
+
+@pytest.mark.parametrize("documents, pages, message", [
+    ([object_lambda_s3(), {**OBJECT_LAMBDA, "Operations": [{"Name": "GetObject", "AuthorizedActions": []}]}],
+     OBJECT_LAMBDA_PAGES, "now lists operations for s3-object-lambda"),
+    ([object_lambda_s3(), OBJECT_LAMBDA], {**OBJECT_LAMBDA_PAGES, "through": []},
+     "no longer say its requests are made through it"),
+    ([object_lambda_s3(GetObject=["s3-object-lambda:GetObject", "s3-object-lambda:GetObjectVersion"]), OBJECT_LAMBDA],
+     OBJECT_LAMBDA_PAGES, "lists GetObject as authorized by .*, not one action the namespace publishes"),
+    ([object_lambda_s3(GetObject=["s3-object-lambda:GetObjects"]), OBJECT_LAMBDA], OBJECT_LAMBDA_PAGES,
+     "not one action the namespace publishes"),
+    ([object_lambda_s3(), OBJECT_LAMBDA],
+     {**OBJECT_LAMBDA_PAGES, "links": {"s3-object-lambda:GetObject": API + "RESTObjectGET.html"}},
+     "links s3-object-lambda:GetObject to .*, not a published action to the page of an operation"),
+])
+def test_listed_operations_the_generator_cannot_pair_fail_rather_than_dropping_a_check(documents, pages, message,
+                                                                                     tmp_path):
+    with pytest.raises(ValueError, match=message):
+        _listed(documents, pages, tmp_path)
+
+
+def test_listed_operations_of_several_clients_give_a_linked_one_no_client_and_are_refused(tmp_path):
+    s3 = object_lambda_s3()
+    s3["Operations"][1]["SDK"] = [{"Name": "s3control", "Package": "Boto3"}]
+    with pytest.raises(ValueError, match="of the clients \\['s3', 's3control'\\], not one"):
+        _listed([s3, OBJECT_LAMBDA], OBJECT_LAMBDA_PAGES, tmp_path)
+
+
+def test_a_copy_whose_vendored_page_names_an_action_on_its_source_reads_it_whatever_version_it_copies(tmp_path):
+    pages = {**S3EXPRESS_PAGES, "permissions": [
+        *S3EXPRESS_PAGES["permissions"],
+        {"operation": "CopyObject", "client": "s3", "action": "s3express:CreateSession", "says": "..."},
+        {"operation": "CopyObject", "client": "s3", "action": "s3express:CreateSession", "copy": "source",
+         "says": "..."},
+        {"operation": "CopyObject", "client": "s3", "action": "s3express:CreateSession", "copy": "target",
+         "says": "..."}]}
+    documents = _vendored(S3EXPRESS, pages, tmp_path)
+
+    assert r.copy_source(documents, None, {"s3express": pages}) == {
+        "s3express": {"CopyObject": {"without": "s3express:CreateSession", "with": "s3express:CreateSession"}}}
+    unlisted = {**pages, "permissions": [entry for entry in pages["permissions"] if "copy" in entry]}
+    with pytest.raises(ValueError, match="not one action of an operation its document lists"):
+        r.copy_source(documents, None, {"s3express": {**unlisted, "permissions": [
+            {**unlisted["permissions"][0], "operation": "UploadPartCopy"}]}})

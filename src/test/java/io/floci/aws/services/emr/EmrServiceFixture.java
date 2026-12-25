@@ -353,6 +353,9 @@ final class EmrServiceFixture {
         final List<Boolean> hbase = new ArrayList<>();
         final List<Boolean> phoenix = new ArrayList<>();
         final List<Boolean> livy = new ArrayList<>();
+        // Whether each one asked for has Zeppelin's server, in the same order, and Oozie's.
+        final List<Boolean> zeppelin = new ArrayList<>();
+        final List<Boolean> oozie = new ArrayList<>();
         // The Flink image each one asked for has EMR's Flink from, null for none, in the same order.
         final List<String> flinkImages = new ArrayList<>();
         // Each image released, by id.
@@ -368,6 +371,8 @@ final class EmrServiceFixture {
             hbase.add(contents.hbase());
             phoenix.add(contents.phoenix());
             livy.add(contents.livy());
+            zeppelin.add(contents.zeppelin());
+            oozie.add(contents.oozie());
             flinkImages.add(contents.flinkImage());
             if (failure != null) {
                 throw failure;
@@ -553,9 +558,7 @@ final class EmrServiceFixture {
     EmrService withHiveImageTemplate(String hiveImageTemplate) {
         EmulatorConfig config = config(false);
         when(config.services().emr().hiveImageTemplate()).thenReturn(Optional.of(hiveImageTemplate));
-        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
-                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
-                iam, scaling);
+        return configured(config);
     }
 
     /**
@@ -565,9 +568,7 @@ final class EmrServiceFixture {
     EmrService withPig() {
         EmulatorConfig config = config(false);
         when(config.services().emr().pig().enabled()).thenReturn(true);
-        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
-                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
-                iam, scaling);
+        return configured(config);
     }
 
     /**
@@ -577,9 +578,7 @@ final class EmrServiceFixture {
     EmrService withSqoop() {
         EmulatorConfig config = config(false);
         when(config.services().emr().sqoop().enabled()).thenReturn(true);
-        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
-                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
-                iam, scaling);
+        return configured(config);
     }
 
     /**
@@ -606,9 +605,7 @@ final class EmrServiceFixture {
         when(config.services().emr().presto().memoryMb()).thenReturn(2048);
         when(config.services().emr().presto().maxWorkers()).thenReturn(4);
         when(config.services().emr().presto().workerMemoryMb()).thenReturn(1024);
-        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
-                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
-                iam, scaling);
+        return configured(config);
     }
 
     /**
@@ -621,23 +618,15 @@ final class EmrServiceFixture {
 
     /** A new service on the same storage and clock, with Floci's HBase on, and IAM enforcement as given. */
     EmrService withHbase(boolean iamEnforced) {
-        EmulatorConfig config = config(false);
-        when(config.services().emr().hbase().enabled()).thenReturn(true);
-        when(config.services().iam().enforcementEnabled()).thenReturn(iamEnforced);
-        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
-                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
-                iam, scaling);
+        return withEnabled(iamEnforced, config -> when(config.services().emr().hbase().enabled()).thenReturn(true));
     }
 
     /** A new service on the same storage and clock, with Floci's HBase and Phoenix on, and IAM enforcement as given. */
     EmrService withPhoenix(boolean iamEnforced) {
-        EmulatorConfig config = config(false);
-        when(config.services().emr().hbase().enabled()).thenReturn(true);
-        when(config.services().emr().phoenix().enabled()).thenReturn(true);
-        when(config.services().iam().enforcementEnabled()).thenReturn(iamEnforced);
-        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
-                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
-                iam, scaling);
+        return withEnabled(iamEnforced, config -> {
+            when(config.services().emr().hbase().enabled()).thenReturn(true);
+            when(config.services().emr().phoenix().enabled()).thenReturn(true);
+        });
     }
 
     /** A new service on the same storage and clock, with Floci's Flink on at its default image. */
@@ -647,30 +636,64 @@ final class EmrServiceFixture {
 
     /** A new service on the same storage and clock, with Floci's Flink on, and IAM enforcement as given. */
     EmrService withFlink(boolean iamEnforced) {
-        EmulatorConfig config = config(false);
-        when(config.services().emr().flink().enabled()).thenReturn(true);
-        when(config.services().iam().enforcementEnabled()).thenReturn(iamEnforced);
-        when(config.services().emr().flink().imageTemplate())
-                .thenReturn("public.ecr.aws/emr-on-eks/flink/%s-flink:latest");
-        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
-                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
-                iam, scaling);
+        return withEnabled(iamEnforced, config -> {
+            when(config.services().emr().flink().enabled()).thenReturn(true);
+            when(config.services().emr().flink().imageTemplate())
+                    .thenReturn("public.ecr.aws/emr-on-eks/flink/%s-flink:latest");
+        });
     }
 
     /** A new service on the same storage and clock, with Floci's Livy on, and IAM enforcement as given. */
     EmrService withLivy(boolean iamEnforced) {
-        EmulatorConfig config = config(false);
-        when(config.services().emr().livy().enabled()).thenReturn(true);
-        when(config.services().iam().enforcementEnabled()).thenReturn(iamEnforced);
-        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
-                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
-                iam, scaling);
+        return withEnabled(iamEnforced, config -> when(config.services().emr().livy().enabled()).thenReturn(true));
+    }
+
+    /**
+     * A new service on the same storage and clock, with Floci's Zeppelin on, Floci's Livy too where {@code livy}, and
+     * IAM enforcement as given.
+     */
+    EmrService withZeppelin(boolean livy, boolean iamEnforced) {
+        return withEnabled(iamEnforced, config -> {
+            when(config.services().emr().zeppelin().enabled()).thenReturn(true);
+            when(config.services().emr().livy().enabled()).thenReturn(livy);
+        });
+    }
+
+    /** A new service on the same storage and clock, with Floci's Oozie on, and IAM enforcement as given. */
+    EmrService withOozie(boolean iamEnforced) {
+        return withEnabled(iamEnforced, config -> when(config.services().emr().oozie().enabled()).thenReturn(true));
+    }
+
+    /**
+     * A new service on the same storage and clock, with Floci's Hue on at its defaults, and IAM enforcement as given.
+     */
+    EmrService withHue(boolean iamEnforced) {
+        return withEnabled(iamEnforced, config -> {
+            when(config.services().emr().hue().enabled()).thenReturn(true);
+            when(config.services().emr().hue().image()).thenReturn("gethue/hue:%s");
+            when(config.services().emr().hue().memoryMb()).thenReturn(1024);
+        });
     }
 
     /** A new service on the same storage and clock, as {@link #restart} builds, with this default release label. */
     EmrService withDefaultReleaseLabel(String label) {
         EmulatorConfig config = config(false);
         when(config.services().emr().defaultReleaseLabel()).thenReturn(label);
+        return configured(config);
+    }
+
+    // A new service on the same storage and clock, with what on turns on in its configuration, and IAM enforcement as
+    // given.
+    private EmrService withEnabled(boolean iamEnforced, Consumer<EmulatorConfig> on) {
+        EmulatorConfig config = config(false);
+        on.accept(config);
+        when(config.services().iam().enforcementEnabled()).thenReturn(iamEnforced);
+        return configured(config);
+    }
+
+    // A new service on the same storage and clock, as restart builds, on that configuration, its steps' threads this
+    // fixture's, and its events not delivered.
+    private EmrService configured(EmulatorConfig config) {
         return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
                 mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
                 iam, scaling);

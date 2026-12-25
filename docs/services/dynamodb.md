@@ -38,6 +38,30 @@ table of that name, the one DynamoDB acts on.
   [SELECT statement it evaluates](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ql-functions.exists.html),
   and the index of a statement with `?` placeholders is read before they are bound. A request naming nothing is
   checked as its own operation on `*`; a state machine's task naming nothing is left to DynamoDB to answer.
+- An `UpdateTable` adding a replica is also checked on the table in the replica's Region, as each action the
+  [global tables security page](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/globaltables-security.html)
+  says a replica to be added needs there: `dynamodb:CreateTableReplica`, which botocore says the request invokes in
+  that Region, `CreateTable`, `Query`, `Scan`, `UpdateItem`, `PutItem`, `GetItem`, `DeleteItem` and
+  `BatchWriteItem`. One updating a replica is checked as `dynamodb:UpdateTable` on the table in the replica's Region.
+- A `StartBulkPutItems` is checked as each action the
+  [bulk put items page](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/BulkPutItems.Considerations.html)
+  lists for it, on its scope: `dynamodb:StartBulkOperation` on `bulk-operation/*` and `dynamodb:BulkPutItems` on
+  the table its `TableName` names. No action named `StartBulkPutItems` is checked, as none exists. The page also
+  says the start call evaluates the target table's tags and resource-based policy; Floci does not apply those to
+  `dynamodb:StartBulkOperation`.
+- A `RestoreTableFromBackup` or `RestoreTableToPointInTime` is also checked on the table its `TargetTableName` names
+  as each read and write action the
+  [backup and restore IAM examples](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/backuprestore_IAM.html)
+  allow beside it: `dynamodb:PutItem`, `UpdateItem`, `DeleteItem`, `GetItem`, `Query`, `Scan` and `BatchWriteItem`.
+- `dynamodb:ReturnValues` and `dynamodb:ReturnConsumedCapacity` are read from the request member
+  [AWS's emulator of DynamoDB](https://github.com/aws/aws-emulator/tree/main/services/service-com-amazonaws-dynamodb-dynamodb-20120810)
+  gives each from, for the actions the Service Authorization Reference gives them, as the generated DynamoDB
+  condition key table records it: `ReturnValues` on a `PutItem`, `UpdateItem` or `DeleteItem`, `NONE` when the
+  request leaves it out, and `ReturnConsumedCapacity` on a `GetItem`, `BatchGetItem`, `BatchWriteItem`, `PutItem`,
+  `UpdateItem`, `DeleteItem`, `Query` or `Scan`, absent when the request leaves it out. A single-item write's
+  `ReturnValuesOnConditionCheckFailure` gives neither, and neither does a 2011-12-05 request. The items of a
+  transaction and the statements of a PartiQL request keep the keys described above; the transaction's
+  `ReturnConsumedCapacity` is not given to its items.
 
 ## Supported Actions
 
@@ -126,19 +150,44 @@ the AWS [2011-12-05 DescribeTable](https://docs.aws.amazon.com/amazondynamodb/la
 and [BatchWriteItem](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/API_BatchWriteItem_v20111205.html)
 documentation.
 
-## Query and Scan IAM selection
+## IAM selection
 
-With IAM enforcement enabled, `dynamodb:Select` includes the effective selection
-for `Query` and `Scan`: `ALL_ATTRIBUTES` for an unprojected table read,
-`ALL_PROJECTED_ATTRIBUTES` for an unprojected index read, and
-`SPECIFIC_ATTRIBUTES` when a nonblank projection expression or a nonempty
-attribute list is supplied. Blank expressions and empty lists retain the table or
-index default for IAM evaluation. An explicit `Select` value
-is preserved. Legacy Query uses `Count` and `AttributesToGet` for the same purpose.
+With IAM enforcement enabled, `dynamodb:Select` is the selection
+[AWS's emulator of DynamoDB](https://github.com/aws/aws-emulator/tree/main/services/service-com-amazonaws-dynamodb-dynamodb-20120810)
+authorizes a read with, as the generated DynamoDB condition key table records it. A `GetItem`, each table of a
+`BatchGetItem` and each `Get` of a `TransactGetItems` give `SPECIFIC_ATTRIBUTES` when they name a projection and
+`ALL_ATTRIBUTES` when they do not. A `Query` or `Scan` gives the `Select` it states, else `SPECIFIC_ATTRIBUTES` when
+it names a projection, `ALL_PROJECTED_ATTRIBUTES` when it reads an index, and `ALL_ATTRIBUTES` otherwise. Blank
+expressions and empty lists name no projection. A PartiQL statement gives no `dynamodb:Select`, as the emulator
+authorizes one with none. Legacy Query uses `Count` and `AttributesToGet` for the same purpose.
 
 `dynamodb:Attributes` still describes attributes named in the request, not all
 attributes returned. An attributes-only condition does not require a projection;
 use a `dynamodb:Select` condition when the policy must require specific attributes.
+
+## IAM leading keys
+
+With IAM enforcement enabled, `dynamodb:LeadingKeys` is the partition key values a request addresses, as
+[AWS's emulator of DynamoDB](https://github.com/aws/aws-emulator/tree/main/services/service-com-amazonaws-dynamodb-dynamodb-20120810)
+reads them for the actions the Service Authorization Reference gives the key, as the generated DynamoDB condition
+key table records it:
+
+- A `GetItem`, `PutItem`, `UpdateItem` or `DeleteItem` gives the partition attribute of its `Key` or `Item`, each
+  table of a `BatchGetItem` or `BatchWriteItem` that of each key and item it names, and each item of a transaction
+  that of its own key or item, as the request of its own action does.
+- A `Query` gives the value its key condition compares the partition key equal to: the table's, or that of the
+  index it names.
+- A PartiQL `INSERT` gives the partition attribute of the item it stores. A `SELECT`, `UPDATE`, `DELETE` or `EXISTS`
+  gives the value the top-level `AND` of its `WHERE` clause compares the partition key of its table or index equal
+  to, the first where it compares it twice. A clause pinning it by `OR`, `IN` or a range pins none. A statement
+  request is read on the table its statement names, whatever `TableName` it carries.
+- A `Scan`, and a statement pinning no partition, give none. A `ForAllValues` condition holds for a request giving
+  none, so add `"Null": {"dynamodb:LeadingKeys": "false"}` to require one.
+
+A number is given in the canonical form DynamoDB stores it in, so `12345.0` and `12345` address one partition. A
+binary is given as the standard base64 of its bytes. The developer guide supports only `BinaryEquals` on a binary
+partition key; Floci gives that text to every condition operator. A request one of whose partition values has no such
+text, as a `BOOL`, a missing partition attribute or a number outside the range DynamoDB stores, gives none at all.
 
 ## Legacy conditional requests
 

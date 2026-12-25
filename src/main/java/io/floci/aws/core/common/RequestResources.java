@@ -3,6 +3,7 @@ package io.floci.aws.core.common;
 import io.floci.aws.core.common.auth.SigV4Canonicalization;
 import io.floci.aws.services.iam.IamActionRegistry;
 import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ArrayNode;
@@ -56,9 +57,10 @@ public final class RequestResources {
 
     /**
      * The namespaces whose Query handler reads every list it serves through {@link AwsQueryLists}, past a gap, where
-     * another's loops from 1 to the first number it is not given: CloudWatchMetricsQueryHandler's.
+     * another's loops from 1 to the first number it is not given: CloudWatchMetricsQueryHandler's, and those of both
+     * Elastic Load Balancing APIs, ElbClassicQueryHandler and ElbV2QueryHandler.
      */
-    private static final Set<String> READ_PAST_A_GAP = Set.of("cloudwatch:");
+    private static final Set<String> READ_PAST_A_GAP = Set.of("cloudwatch:", "elasticloadbalancing:");
 
     private static final Pattern VARIABLE = Pattern.compile("\\$\\{(\\w+)}");
     /** The variables an ARN format takes from where the resource is, not from what the request names. */
@@ -1096,6 +1098,34 @@ public final class RequestResources {
         return format == null || arn == null ? arn : format.checked(arn);
     }
 
+    /** The ARN format of each resource type of {@code namespace}, by its type; empty for a namespace not read. */
+    public static Map<String, String> typeFormats(String namespace) {
+        Map<String, String> formats = new LinkedHashMap<>();
+        RequestResourceMembers.table().formats().getOrDefault(namespace, Map.of())
+                .forEach((type, format) -> formats.put(type, format.format()));
+        return Map.copyOf(formats);
+    }
+
+    /**
+     * The resource types the Service Reference lists each action of {@code namespace} as acting on, by the action's
+     * name in lower case, action names not being case-sensitive ({@code policyActions}): what a resource policy of the
+     * namespace may name as an action, and what each acts on. Empty for a namespace the table does not read.
+     */
+    public static Map<String, List<String>> policyActions(String namespace) {
+        return RequestResourceMembers.table().policyActions().getOrDefault(namespace, Map.of());
+    }
+
+    /**
+     * Whether the Service Reference lists {@code key} among the condition keys of {@code namespace}
+     * ({@code policyConditionKeys}), in any case, condition key names not being case-sensitive, and any nonempty text
+     * standing in the place of a placeholder of a key holding one ({@code s3:ExistingObjectTag/<key>}).
+     */
+    public static boolean listsConditionKey(String namespace, String key) {
+        RequestResourceMembers.PolicyConditionKeys keys = RequestResourceMembers.table().policyConditionKeys()
+                .get(namespace);
+        return keys != null && key != null && keys.lists(key);
+    }
+
     /** Whether the Service Reference gives {@code namespace} each of {@code types}, by its ARN format. */
     public static boolean hasTypes(String namespace, Collection<String> types) {
         Map<String, RequestResourceMembers.ArnFormat> formats = RequestResourceMembers.table().formats().get(namespace);
@@ -1223,8 +1253,10 @@ public final class RequestResources {
      * its message's From line is checked on the Source's identity still; one covering a member covers the header
      * lines standing in for it too. A member giving no such ARN names no resource, so the key's stands, as the handler
      * sends from the caller's own identity then. The key is read as {@link IamConditionContextResolver#keyValues}
-     * reads it from {@code request}. What the resource records by default that the request uses is read first,
-     * whatever names the resource ({@link #defaulted}).
+     * reads it from {@code request} for the operation the resource is read as
+     * ({@link RequestResourceMembers.KeyResource#readAs}): a v2 SendBulkEmail's as its v2 SendEmail's. What the
+     * resource records by default that the request uses is read first, whatever names the resource
+     * ({@link #defaulted}).
      */
     private static List<String> keyed(RequestResourceMembers.Table table, String operation, Predicate<String> reads,
                                       Map<String, String> form, JsonNode body, SentRequest request, String partition,
@@ -1234,13 +1266,18 @@ public final class RequestResources {
         Set<String> arns = new LinkedHashSet<>();
         for (RequestResourceMembers.KeyResource resource : keyed) {
             RequestResourceMembers.ArnFormat format = formats(table, operation).get(resource.type());
-            if (resource.apis().stream().noneMatch(reads)) {
+            // A request whose API is not known is read for the resources of its own wire shape's APIs alone, as the
+            // key is read from their members alone: a v2 SendEmail's JSON body gives v1's none.
+            boolean query = !request.form().isEmpty();
+            if (resource.apis().stream().noneMatch(reads)
+                    || resource.apis().stream().noneMatch(api -> Api.sends(api, query))) {
                 continue;
             }
-            List<String> values = IamConditionContextResolver.keyValues(operation, resource.key(), request);
+            List<String> values = IamConditionContextResolver.keyValues(resource.readAs(), resource.key(), request);
             defaulted(arns, resource, values, formats(table, operation), form, body,
                     request.only(namingInstead(table, operation, resource)), region, stored);
-            boolean fromHeaders = IamConditionContextResolver.readsFromHeaders(operation, resource.key(), request);
+            boolean fromHeaders = IamConditionContextResolver.readsFromHeaders(resource.readAs(), resource.key(),
+                    request);
             if (resource.unless().stream().filter(unless -> !unless.header() || fromHeaders)
                     .flatMap(unless -> arnValues(operation, form, body, unless.member()).stream())
                     .anyMatch(value -> format.pattern().matcher(value).matches())) {
@@ -1934,7 +1971,7 @@ public final class RequestResources {
             return null;
         }
         String version = switch (claim.protocol()) {
-            case AWS_QUERY -> queryVersion(ctx);
+            case AWS_QUERY -> queryVersion(operation, ctx);
             case REST -> IamActionRegistry.routeMembers(operation, ctx).apiVersion();
             default -> null;
         };
@@ -1952,10 +1989,16 @@ public final class RequestResources {
 
     /**
      * The {@code Version} a Query request's handler dispatches it by, read as {@link AwsQueryController} reads it: a
-     * POST's from its form alone, never its URL, and a GET's from its query string, each its first value.
+     * POST's from its form alone, never its URL, and a GET's from its query string, each its first value. For Elastic
+     * Load Balancing, whose two APIs share one service, that of the API the controller runs the request in, whatever
+     * Version it declares, or none.
      */
-    private static String queryVersion(ContainerRequestContext ctx) {
-        return IamConditionContextResolver.formParameters(ctx).get("Version");
+    private static String queryVersion(String operation, ContainerRequestContext ctx) {
+        Map<String, String> form = IamConditionContextResolver.formParameters(ctx);
+        return operation.startsWith("elasticloadbalancing:")
+                ? AwsQueryController.elbApiVersion(operation.substring(operation.indexOf(':') + 1),
+                        new MultivaluedHashMap<>(form))
+                : form.get("Version");
     }
 
     /**
