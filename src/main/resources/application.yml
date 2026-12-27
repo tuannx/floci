@@ -855,6 +855,10 @@ floci:
         enabled: false                      # true = run Hue beside the primary node of a docker cluster with Hue
         # image: gethue/hue:%s              # %s = the release's Hue version
         # memory-mb: 1024                   # its container's memory
+      jupyterhub:
+        enabled: false                      # true = run JupyterHub beside a docker cluster's primary node
+        # image: jupyter/scipy-notebook:hub-%s  # %s = the release's JupyterHub version
+        # memory-mb: 2048                   # its container's memory, its users' notebook servers and kernels included
       flink:
         enabled: false                      # true = add EMR's Flink to a docker cluster that installs Flink
         # image-template: public.ecr.aws/emr-on-eks/flink/%s-flink:latest   # %s = the cluster's release label
@@ -1429,6 +1433,10 @@ floci:
       enabled: true
     signer:
       enabled: true
+    amplify:
+      enabled: true
+      # docker-network: floci-network
+      default-build-image: "node:22"           # FLOCI_SERVICES_AMPLIFY_DEFAULT_BUILD_IMAGE
     rolesanywhere:
       enabled: true
     xray:
@@ -1441,7 +1449,7 @@ floci:
       enabled: true
     aps:
       enabled: true
-      cloudwatch-metrics-enabled: true   # FLOCI_SERVICES_APS_CLOUDWATCH_METRICS_ENABLED - publish the anomaly detectors' AWS/Prometheus metrics to CloudWatch once a minute
+      cloudwatch-metrics-enabled: true   # FLOCI_SERVICES_APS_CLOUDWATCH_METRICS_ENABLED - publish AMP's AWS/Prometheus metrics (anomaly detectors, Cortex) to CloudWatch once a minute
       # cortex-url: http://floci-cortex:9009  # set to skip Cortex container management; run with -auth.enabled=true
       # Exact version on purpose: a cached :latest is never re-pulled.
       cortex-image: "quay.io/cortexproject/cortex:v1.22.0"

@@ -64,10 +64,22 @@ When a later resource fails an update of an `AWS::IAM::Role`, the rollback also 
 policy the update attached is detached, and one it detached is attached again. A policy that was
 attached outside the stack before the update stays, also when the update declared it. If a policy
 to put back was deleted and recreated under the same ARN in the meantime, the rollback does not give
-the role the new one, and the stack ends in `UPDATE_ROLLBACK_FAILED`. The same happens when an inline
-policy, the trust policy or the boundary that the update changed was changed again afterwards: the
-later change stays. An edit to anything the update did not change also stays, and does not fail the
-rollback.
+the role the new one, and the stack ends in `UPDATE_ROLLBACK_FAILED`. The same happens when a policy
+the update attached was recreated under the same ARN and attached again, or when an inline policy, the
+trust policy or the boundary that the update changed was changed again afterwards: the later change
+stays. An edit to anything the update did not change also stays, and does not fail the rollback.
+
+Policies the update removed or replaced return only once their old permissions boundary is back. A
+boundary the update set stays while a managed policy the update attached, or one recreated under its
+ARN, is still attached, or while an inline policy the update wrote could not be put back.
+`ContinueUpdateRollback` finishes the rollback once the cause is gone.
+
+An update that fails on the role itself is undone in the same way. A role that was deleted and
+recreated under the same name is left alone.
+
+Deleting the stack, rolling back its creation or dropping the role from the template also leaves such a
+recreated role alone, with its policies, and reports the resource `DELETE_COMPLETE`. A stored stack
+without the role's ID deletes the role by name, and so does Cloud Control's `DeleteResource`.
 
 ## IAM user update rollback
 
@@ -89,9 +101,10 @@ back. A boundary the update set stays while a policy or group the update gave th
 | --- | --- |
 | `DescribeStacks` | Get stack status, parameters, and outputs |
 | `CreateStack` | Deploy a CloudFormation template |
-| `UpdateStack` | Update an existing stack |
+| `UpdateStack` | Update an existing stack; `DisableRollback` keeps a failed update (see [Paused updates](#paused-updates)) |
 | `DeleteStack` | Delete a stack and its resources, keeping those named in `RetainResources` once a delete has failed (see [Deletion Policies](#deletion-policies)) |
 | `ContinueUpdateRollback` | Retry the rollback of a stack in `UPDATE_ROLLBACK_FAILED`, optionally skipping resources or forcing past every failed one (see [Failed update rollbacks](#failed-update-rollbacks)) |
+| `RollbackStack` | Return a stack in `UPDATE_FAILED` to its last stable state, or delete one in `CREATE_FAILED` (see [Paused updates](#paused-updates)) |
 | `UpdateTerminationProtection` | - |
 | `CreateChangeSet` | Create a change set |
 | `DescribeChangeSet` | Get change set details with a computed Add/Modify/Remove resource diff |
@@ -253,12 +266,17 @@ retry. Deleting the current server keeps this snapshot if deletion fails.
 Like AWS's resource handler, `AWS::SSM::Parameter` is created with one `PutParameter` that carries
 the template's tags and does not overwrite. A name that already exists outside the stack fails the
 resource with `ParameterAlreadyExists`; the stack never overwrites, adopts or deletes that
-parameter. Floci applies the `Name`, `Type`, `Value` and `Tags` properties.
+parameter. Floci applies every property of the resource type: a value that does not match
+`AllowedPattern`, or that is longer than its `Tier` allows, fails the resource. An update sends the
+same settings, and what it leaves out follows `PutParameter`: a dropped `Description` or
+`AllowedPattern` is removed, and a dropped `Tier`, `DataType` or `Policies` keeps the stored one.
 
 An update that keeps `Name` overwrites the parameter. When a later resource fails the update, the
 rollback writes the prior value and settings back, as a new SSM version when they changed (the
 version history is not rewound, as on AWS), and returns the tags the previous or the failed
-template set to their prior values; other tags are left alone. As on AWS, the update first checks
+template set to their prior values; other tags are left alone. As on AWS, a parameter the update
+moved to the advanced tier stays there, and a `DataType` or `Policies` the previous template did
+not declare stays as the update left it. Like the handler, the update first checks
 that the parameter exists: one deleted outside the stack fails it with `ParameterNotFound` before
 anything is written. A rollback that finds the parameter gone fails the same way, leaving the stack
 in `UPDATE_ROLLBACK_FAILED`.
@@ -290,16 +308,16 @@ cross-resource references.
 | S3 Tables | `TableBucket`, `Namespace` |
 | S3 Vectors | `VectorBucket`, `Index` |
 | SQS | `Queue`, `QueuePolicy` (accepted; policy not enforced) |
-| SNS | `Topic`, `Subscription`, `TopicPolicy` |
+| SNS | `Topic` (`Tags` are applied on create and updated in place, keeping tags added outside the stack), `Subscription`, `TopicPolicy` |
 | SES | `ConfigurationSet` (Ref returns the set name; `Tags` and every option property are applied on create and updated in place, a dropped option goes back to its default and only the tag keys the stack declared are removed; `SuppressionOptions.ValidationOptions` is accepted and not stored), `ConfigurationSetEventDestination`, `EmailIdentity` (BYODKIM is not supported by this resource; Easy DKIM DNS attributes use the shared emulator signing zone `dkim.amazonses.com` rather than AWS's region- and identity-specific zone assignment), `ReceiptRule` (stored in an existing SES receipt rule set; Ref and RuleName return the rule name; management plane only, with no inbound mail delivery) |
-| DynamoDB | `Table` (`ResourcePolicy` applied on create and update, and detached when an update removes it; the DynamoDB Local backend refuses a declared one. `TimeToLiveSpecification` applied on create and update; to rename an enabled TTL attribute, disable TTL in one update and enable the new attribute in a later one. `KinesisStreamSpecification` applied on create and update; with the DynamoDB Local backend, `StreamArn` is checked as on AWS but nothing is forwarded. `SSESpecification` applied on create, not on update; the DynamoDB Local backend keeps no encryption setting), `GlobalTable` (`SSESpecification` applied on create, not on update, with the AWS managed key; a replica's own `SSESpecification` is not read) |
-| Lambda | `Function` (Zip via S3/inline `ZipFile`, Image, and the `hot-reload` bind-mount bucket), `LayerVersion`, `EventSourceMapping` (SQS, Kinesis, DynamoDB Streams; `ParallelizationFactor` and `TumblingWindowInSeconds` are ignored), `Version`, `Alias` (also what SAM's `AutoPublishAlias` expands into), `Permission`, `CodeSigningConfig`, `EventInvokeConfig` (also what a SAM function's `EventInvokeConfig` expands into), `MicrovmImage`, `NetworkConnector`, `ResourcePolicy` (full function, version and alias ARNs only, as Lambda takes them; overwrites the target's existing policy, and a rollback puts it back (see [Lambda resource policies](#lambda-resource-policies))), `Url`, `WebFunction` (control plane only; the endpoint domain does not serve requests yet), `WebFunctionEndpoint`, `WebFunctionRevision` (every property is createOnly, so a change mints a new revision). Inline `ZipFile` packages include the `cfn-response` (Node.js) / `cfnresponse` (Python) module AWS injects for that code path, so Solutions-style custom-resource handlers work. |
+| DynamoDB | `Table` (`ResourcePolicy` applied on create and update, and detached when an update removes it; the DynamoDB Local backend refuses a declared one. `TimeToLiveSpecification` applied on create and update; to rename an enabled TTL attribute, disable TTL in one update and enable the new attribute in a later one. `KinesisStreamSpecification` applied on create and update; with the DynamoDB Local backend, `StreamArn` is checked as on AWS but nothing is forwarded. `SSESpecification` applied on create, not on update; the DynamoDB Local backend keeps no encryption setting. `PointInTimeRecoverySpecification` applied on create and update; the DynamoDB Local backend keeps recovery off), `GlobalTable` (`SSESpecification` applied on create, not on update, with the AWS managed key; a replica's own `SSESpecification` is not read. `PointInTimeRecoverySpecification` applied from the replica in the stack's region) |
+| Lambda | `Function` (Zip via S3/inline `ZipFile`, Image, and the `hot-reload` bind-mount bucket), `LayerVersion`, `EventSourceMapping` (SQS, Kinesis, DynamoDB Streams; a changed `EventSourceArn`, `StartingPosition`, `StartingPositionTimestamp` or `SelfManagedEventSource` replaces the mapping; `ParallelizationFactor` and `TumblingWindowInSeconds` are ignored), `Version`, `Alias` (also what SAM's `AutoPublishAlias` expands into), `Permission`, `CodeSigningConfig`, `EventInvokeConfig` (also what a SAM function's `EventInvokeConfig` expands into), `MicrovmImage`, `NetworkConnector`, `ResourcePolicy` (full function, version and alias ARNs only, as Lambda takes them; overwrites the target's existing policy, and a rollback puts it back (see [Lambda resource policies](#lambda-resource-policies))), `Url`, `WebFunction` (control plane only; the endpoint domain does not serve requests yet), `WebFunctionEndpoint`, `WebFunctionRevision` (every property is createOnly, so a change mints a new revision). Inline `ZipFile` packages include the `cfn-response` (Node.js) / `cfnresponse` (Python) module AWS injects for that code path, so Solutions-style custom-resource handlers work. |
 | Signer | `SigningProfile` (identifiers only; Floci has no Signer API) |
 | IAM | `Role`, `User` (template `LoginProfile` is ignored; an API-created login profile is removed on delete), `AccessKey`, `Policy`, `ManagedPolicy`, `InstanceProfile`, `ServiceLinkedRole` |
 | Organizations | `Organization`, `OrganizationalUnit`, `Account`, `Policy`, `ResourcePolicy` |
 | IAM Identity Center | `Instance` |
 | SSM | `Parameter` |
-| KMS | `Key` (created with `Description`, `KeyPolicy`, `KeySpec`, `KeyUsage`, `Origin`, `MultiRegion`, `Enabled`, `EnableKeyRotation` and `Tags`; updated in place for `Description`, `KeyPolicy`, `Enabled`, `EnableKeyRotation` and `Tags`, keeping tags added outside the stack; a template that drops `Description`, `Enabled` or `EnableKeyRotation` clears the description, enables the key and turns rotation off, a dropped `KeyPolicy` keeps the current policy, and one the stack never declared keeps the value set outside it; a rotation change on a key that stays disabled fails, as AWS raises `DisabledException`; a change to `KeySpec`, `KeyUsage`, `Origin` or `MultiRegion` fails the update, as on AWS, and the stack rolls back), `Alias` |
+| KMS | `Key` (created with `Description`, `KeyPolicy`, `KeySpec`, `KeyUsage`, `Origin`, `MultiRegion`, `Enabled`, `EnableKeyRotation`, `RotationPeriodInDays` and `Tags`; updated in place for `Description`, `KeyPolicy`, `Enabled`, `EnableKeyRotation`, `RotationPeriodInDays` and `Tags`, keeping tags added outside the stack; `RotationPeriodInDays` applies only while `EnableKeyRotation` is true; a template that drops `Description`, `Enabled`, `EnableKeyRotation` or `RotationPeriodInDays` clears the description, enables the key, turns rotation off and sets the period back to 365 days, a dropped `KeyPolicy` keeps the current policy, and one the stack never declared keeps the value set outside it; a rotation change on a key that stays disabled fails, as AWS raises `DisabledException`; a change to `KeySpec`, `KeyUsage`, `Origin` or `MultiRegion` fails the update, as on AWS, and the stack rolls back), `Alias` |
 | Secrets Manager | `Secret`, `SecretTargetAttachment` |
 | ECR | `Repository` |
 | ECS | `Cluster`, `TaskDefinition`, `Service`, `CapacityProvider`, `ClusterCapacityProviderAssociations` |
@@ -319,7 +337,7 @@ cross-resource references.
 | Application Auto Scaling | `ScalableTarget` (`ScheduledActions` are accepted and not run; Floci has no scheduled scaling), `ScalingPolicy` |
 | Route 53 | `HostedZone`, `RecordSet`, `RecordSetGroup` (written in one change batch, so a record set that cannot be written leaves the zone unchanged; every record set must be in the group's hosted zone), `HealthCheck` |
 | Cloud Map | `HttpNamespace`, `PrivateDnsNamespace`, `PublicDnsNamespace`, `Service` |
-| API Gateway (v1) | `RestApi` (`Policy` takes the place of a resource policy in the OpenAPI document; a template that drops it clears it, and rollback restores it), `Resource`, `Authorizer` (created with `Name`, `Type`, `AuthorizerUri`, `IdentitySource`, `AuthorizerResultTtlInSeconds` and `ProviderARNs`; updated in place for those, keeping the id; a template that drops `AuthorizerResultTtlInSeconds`, `IdentitySource` or `ProviderARNs` restores the TTL of 300 and clears the identity source and the pools, a dropped `AuthorizerUri` keeps the current one, and dropping `IdentitySource` from a `TOKEN` or `COGNITO_USER_POOLS` authorizer fails the resource, as AWS requires it there; a change to `RestApiId` replaces the authorizer, as the registry marks it create-only, and deletes the old one once the update commits; `AuthorizerCredentials`, `AuthType` and `IdentityValidationExpression` are not stored), `Method`, `Model`, `RequestValidator`, `Deployment`, `Stage` (created with `RestApiId`, `StageName`, `DeploymentId`, `Description`, `AccessLogSetting` and `MethodSettings`; updated in place for those settings, keeping stage variables and other methods; a method field dropped from a retained entry keeps its value, as AWS keeps it, and rollback restores the method fields changed by the stack; a template that drops `Description` clears it, and a dropped `DeploymentId` keeps the current one; dropping a previously declared access log member clears it, even if an older deployment ignored it, while members never declared in either template are kept; rollback restores changed log members by API and stage name, including a stage recreated at the same address; stack log writes and undo treat an empty access log object as absent, without changing direct patches or scalar-only updates; settings are stored but do not deliver logs; a change to `RestApiId` or `StageName` replaces the stage, as the registry marks them create-only, and deletes the old one once the update commits unless `UpdateReplacePolicy: Retain` keeps it, a name already taken on the API fails the update; `CacheClusterEnabled`, `CacheClusterSize`, `CanarySetting`, `ClientCertificateId`, `DocumentationVersion`, `Tags`, `TracingEnabled` and `Variables` are accepted and not stored), `Account`, `DomainName`, `BasePathMapping`, `GatewayResponse`, `ApiKey`, `UsagePlan`, `UsagePlanKey` |
+| API Gateway (v1) | `RestApi` (`Policy` takes the place of a resource policy in the OpenAPI document; a template that drops it clears it, and rollback restores it; `BinaryMediaTypes`, `ApiKeySourceType` and `MinimumCompressionSize` are updated in place, a template that drops one puts its default back, and rollback restores it; with an OpenAPI document, its API key source and compression size take precedence and its binary types join the declared ones), `Resource`, `Authorizer` (created with `Name`, `Type`, `AuthorizerUri`, `IdentitySource`, `AuthorizerResultTtlInSeconds` and `ProviderARNs`; updated in place for those, keeping the id; a template that drops `AuthorizerResultTtlInSeconds`, `IdentitySource` or `ProviderARNs` restores the TTL of 300 and clears the identity source and the pools, a dropped `AuthorizerUri` keeps the current one, and dropping `IdentitySource` from a `TOKEN` or `COGNITO_USER_POOLS` authorizer fails the resource, as AWS requires it there; a change to `RestApiId` replaces the authorizer, as the registry marks it create-only, and deletes the old one once the update commits; `AuthorizerCredentials`, `AuthType` and `IdentityValidationExpression` are not stored), `Method`, `Model`, `RequestValidator`, `Deployment`, `Stage` (created with `RestApiId`, `StageName`, `DeploymentId`, `Description`, `Variables`, `AccessLogSetting` and `MethodSettings`; updated in place for those settings, keeping other methods and the variables the template never declared, and removing a variable it dropped; a method field dropped from a retained entry keeps its value, as AWS keeps it, and rollback restores the method fields changed by the stack; a template that drops `Description` clears it, and a dropped `DeploymentId` keeps the current one; dropping a previously declared access log member clears it, even if an older deployment ignored it, while members never declared in either template are kept; rollback restores changed log members by API and stage name, including a stage recreated at the same address; stack log writes and undo treat an empty access log object as absent, without changing direct patches or scalar-only updates; settings are stored but do not deliver logs; a change to `RestApiId` or `StageName` replaces the stage, as the registry marks them create-only, and deletes the old one once the update commits unless `UpdateReplacePolicy: Retain` keeps it, a name already taken on the API fails the update; `CacheClusterEnabled`, `CacheClusterSize`, `CanarySetting`, `ClientCertificateId`, `DocumentationVersion`, `Tags` and `TracingEnabled` are accepted and not stored), `Account`, `DomainName`, `BasePathMapping`, `GatewayResponse`, `ApiKey`, `UsagePlan`, `UsagePlanKey` |
 | API Gateway v2 | `Api`, `Authorizer`, `Route`, `Integration`, `Stage`, `Deployment`, `DomainName`, `ApiMapping`, `VpcLink` |
 | AppSync | `GraphQLApi`, `GraphQLSchema`, `DataSource`, `FunctionConfiguration`, `Resolver`, `ApiKey`. `Ref` on `GraphQLApi` and `ApiKey` returns the ARN, as on AWS. See [AppSync](appsync.md#cloudformation) for `Ref` and `Fn::GetAtt` compared with AWS. |
 | AppConfig | `Application`, `Environment` (`Tags` and `DeletionProtectionCheck` are accepted and not stored), `ConfigurationProfile` (`Tags`, `KmsKeyIdentifier`, `RetrievalRoleArn`, `Validators` and `DeletionProtectionCheck` are accepted and not stored), `DeploymentStrategy` (`Tags` are accepted and not stored; `ReplicateTo: SSM_DOCUMENT` writes no SSM document). `Ref` returns the AppConfig ID of each. See [AppConfig](appconfig.md#cloudformation) for updates and replacement. |
@@ -996,8 +1014,6 @@ Deviations from AWS:
   unsupported property such as `Tags` is ignored, and a `ResourceArn` outside the registry schema's
   pattern, such as an S3 ARN or a dotted name, fails when the resource is provisioned. AWS refuses
   it in property validation, even with `DisableValidation`.
-- `DisableRollback` and `OnFailure` are ignored: a failed create rolls back and puts back the policy
-  it overwrote. AWS keeps the new policy, and a later `DeleteStack` deletes it.
 - A short function name as `ResourceArn` fails the create, as on AWS, but the stack ends
   `ROLLBACK_COMPLETE`. AWS ends `ROLLBACK_FAILED`, since its rollback fails the same way.
 - An alias ARN longer than 140 characters is refused with `ValidationException`, as Floci's other
@@ -1164,7 +1180,7 @@ while the route's authorization type stays `JWT` or `CUSTOM`. An `Instance`'s dr
 cleared: a running instance is stopped for the rewrite and started again, and a stopped one stays stopped.
 An `Alias`'s, a `Secret`'s and a `UserPoolGroup`'s dropped `Description` and a `Trail`'s dropped
 `S3KeyPrefix` are cleared. A dropped `RoutingConfig` removes the alias weights. A key's dropped `Description` is cleared, its dropped `Enabled` enables it and its dropped
-`EnableKeyRotation` turns rotation off; a dropped `KeyPolicy` keeps the policy. The other members of
+`EnableKeyRotation` turns rotation off; its dropped `RotationPeriodInDays` goes back to 365 days; a dropped `KeyPolicy` keeps the policy. The other members of
 those five types are kept or create-only when dropped, as the drop policy table lists them, except a
 `Secret`'s `Tags`, which every update drives to the template.
 An update that drops a `PrefixList`'s `AddressFamily` or `PrefixListName`, or a `Route`'s or
@@ -1529,6 +1545,70 @@ inherited tags included. A nested stack the update re-deployed with a different 
 different parameter values, including in a descendant, is not restored: the stack ends `UPDATE_ROLLBACK_FAILED` rather than
 claiming a nested deployment rollback Floci does not implement yet.
 
+## One entity, one logical ID
+
+A resource fails with `<physical id> already exists in stack <stack ARN>` when the entity it names
+already belongs to another logical ID of the stack, for example after a logical ID is renamed while
+`TableName` stays. Nothing is written, and the stack rolls back. The names an update moves away
+from or removes stay taken until it ends, also with `DeletionPolicy: Retain`. AWS refuses some of
+these templates earlier, before the deployment starts.
+
+Floci compares the type's primary identifier in AWS's resource schema. It does not check:
+
+- a type whose identifier AWS generates, such as the queue URL of `AWS::SQS::Queue` or the ARN of
+  `AWS::SNS::Topic` and `AWS::Events::Rule`, even when the template names the entity
+- `AWS::Scheduler::Schedule` and `AWS::Batch::JobDefinition`
+- an identifier property that is omitted or does not resolve, except `EventBusName` of
+  `AWS::Events::EventBusPolicy`, which then means the `default` bus
+- an identifier behind a dynamic reference (`{{resolve:...}}`) whose value changed since the last
+  deployment
+- an entity an earlier update removed from the template and failed to delete
+- another stack
+
+## Failed creates
+
+A create whose resource fails rolls back to `ROLLBACK_COMPLETE` unless `CreateStack` says otherwise:
+
+- `DisableRollback=true`, or `OnFailure=DO_NOTHING`, leaves the stack `CREATE_FAILED` and keeps the
+  resources it created, and `DescribeStacks` reports `DisableRollback: true`. `DeleteStack` removes them.
+- `OnFailure=DELETE` deletes the stack and its resources after the failure. A stack with termination
+  protection stays `CREATE_FAILED`.
+
+An update of a stack kept this way creates the resources that failed again, also when the template is
+the same. It rolls back when it fails.
+
+A create that fails because another stack already uses an export name is the exception: by default too,
+the stack stays `CREATE_FAILED` with its resources. This was not read against AWS.
+
+Passing both `DisableRollback` and `OnFailure` is a `ValidationError`. `ExecuteChangeSet` with
+`DisableRollback=true` keeps a failed create in the same way, and `RollbackStack` deletes a stack in
+`CREATE_FAILED`, as it has no stable state to return to. That delete takes the resources marked
+`RetainExceptOnCreate`, and with `RetainExceptOnCreate=true` in the request also those marked `Retain`,
+except in a nested stack. An update of a `CREATE_FAILED` stack is accepted without `DisableRollback`, which
+AWS documents as required. `CreateChangeSet` ignores `OnStackFailure`.
+
+## Paused updates
+
+`UpdateStack` and `ExecuteChangeSet` with `DisableRollback=true` leave a failed update in
+`UPDATE_FAILED`: the resources it updated keep their new state, and the one that failed goes back to its
+last stable one. An update that replaced a resource rolls back anyway, as AWS does not support pausing
+those. From `UPDATE_FAILED`:
+
+- Another update with `DisableRollback=true`, also with the same template, updates what the failed one
+  did not get to. Without `DisableRollback` it is refused with `ValidationError`.
+- `RollbackStack` returns the stack to the state from before the failed update and settles it in
+  `UPDATE_ROLLBACK_COMPLETE`. From any other status than `UPDATE_FAILED` and `CREATE_FAILED` it is refused
+  with `ValidationError`.
+- `DeleteStack` deletes the stack.
+
+When a second update fails too, `RollbackStack` goes back to the state from before the first one. A
+resource that both changed, and that the second did not return to its stable properties, cannot follow
+when its rollback needs the state Floci saved as it changed it: it is left `UPDATE_FAILED` and the stack
+settles in `UPDATE_ROLLBACK_FAILED`, where `ContinueUpdateRollback` can skip it. A change set created in
+`UPDATE_FAILED` lists what the new template changes, without the resources it will retry. Rolling back an
+update deletes what it created whatever its `DeletionPolicy`, and the response of `RollbackStack` carries
+no `OperationId`.
+
 ## Failed update rollbacks
 
 When an update fails, Floci rolls back the resources it changed. A resource whose rollback fails
@@ -1620,11 +1700,13 @@ resource's progress sends nothing, a parent's record of a nested stack included.
 once. When a caller creates, updates or deletes a stack, its own start event reports
 `User Initiated` in both `DescribeStackEvents` and the EventBridge status detail.
 
-A failed create or update ends as it does on AWS. A root whose nested stack fails goes from
+A failed create or update ends as it does on AWS. By default, a root whose nested stack fails goes from
 `CREATE_IN_PROGRESS` to `ROLLBACK_IN_PROGRESS` and `ROLLBACK_COMPLETE`, or from `UPDATE_IN_PROGRESS`
 through `UPDATE_ROLLBACK_IN_PROGRESS` and `UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS` to
 `UPDATE_ROLLBACK_COMPLETE`, with no `CREATE_FAILED` or `UPDATE_FAILED`. A nested stack whose create
 fails sends `CREATE_FAILED`, and its rollback shows as `DELETE_IN_PROGRESS` and `DELETE_COMPLETE`.
+A root created with `DisableRollback=true`, or with `OnFailure` `DO_NOTHING` or `DELETE`, sends
+`CREATE_FAILED` instead of rolling back (see [Failed creates](#failed-creates)).
 A failure in a root's own resource with its nested stack healthy, and a delete that fails, send the
 statuses CloudFormation documents from the same code; neither was read against AWS.
 

@@ -53,12 +53,12 @@ class IamDataVerifyTest(unittest.TestCase):
     def test_empty_diff_keeps_full_verification(self):
         result, calls = self.run_gate(self.changed_file(""))
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(42, len(calls))
+        self.assertEqual(45, len(calls))
 
     def test_weekly_run_checks_every_file(self):
         result, calls = self.run_gate()
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(42, len(calls))
+        self.assertEqual(45, len(calls))
 
     def test_the_cloudtrail_s3_data_events_check_covers_its_fetcher(self):
         result, calls = self.run_gate(self.changed_file("tools/aws/fetch_cloudtrail_s3_data_events.py\n"))
@@ -410,7 +410,12 @@ class IamDataVerifyTest(unittest.TestCase):
             self.calls.unlink(missing_ok=True)
             result, calls = self.run_gate(self.changed_file(path + "\n"))
             self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual(["slr-refusals-verify"], calls, path)
+            # The S3 policy refusals fetcher reads its checks with this fetcher's helpers, so a change to it is a
+            # change to that one too.
+            if path == "tools/aws/fetch_iam_slr_refusals.py":
+                self.assertEqual(["slr-refusals-verify", "s3-policy-refusals-verify"], calls, path)
+            else:
+                self.assertEqual(["slr-refusals-verify"], calls, path)
             self.assertIn(f"      - '{path}'\n", workflow, path)
         # The pin names the botocore whose IAM model gives each code its status, and is the source of the other
         # generators reading a model of it too.
@@ -449,15 +454,45 @@ class IamDataVerifyTest(unittest.TestCase):
             self.assertEqual(["iam-access-denied-messages-verify"], calls, path)
             self.assertIn(f"      - '{path}'\n", workflow, path)
 
-    def test_the_iam_quotas_check_covers_its_fetcher(self):
-        root = Path(__file__).resolve().parents[2]
-        workflow = (root / ".github/workflows/iam-data-drift.yml").read_text(encoding="utf-8")
-        for path in ("src/main/resources/aws/iam-quotas.json", "tools/aws/fetch_iam_quotas.py",
-                     "tools/aws/test_fetch_iam_quotas.py"):
+    def assert_covers(self, target, *paths):
+        """A change to each of `paths` runs the workflow, and of the checks `target` alone."""
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/iam-data-drift.yml").read_text(
+            encoding="utf-8")
+        for path in paths:
             self.calls.unlink(missing_ok=True)
             result, calls = self.run_gate(self.changed_file(path + "\n"))
             self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual(["iam-quotas-verify"], calls, path)
+            self.assertEqual([target], calls, path)
+            self.assertIn(f"      - '{path}'\n", workflow, path)
+
+    def test_the_iam_quotas_check_covers_its_fetcher(self):
+        self.assert_covers("iam-quotas-verify",
+                           "src/main/resources/aws/iam-quotas.json",
+                           "tools/aws/fetch_iam_quotas.py",
+                           "tools/aws/test_fetch_iam_quotas.py")
+
+    def test_the_sam_policies_check_covers_its_fetcher(self):
+        self.assert_covers("sam-policies-verify",
+                           "src/main/resources/aws/sam-policies.json",
+                           "tools/aws/fetch_sam_policies.py",
+                           "tools/aws/test_fetch_sam_policies.py")
+
+    def test_the_s3_policy_refusals_check_covers_its_fetcher(self):
+        self.assert_covers("s3-policy-refusals-verify",
+                           "src/main/resources/aws/s3-policy-refusals.json",
+                           "tools/aws/fetch_s3_policy_refusals.py",
+                           "tools/aws/test_fetch_s3_policy_refusals.py")
+
+    def test_the_dynamodb_stream_view_type_check_covers_its_fetcher(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/iam-data-drift.yml").read_text(encoding="utf-8")
+        for path in ("tools/aws/sources/dynamodb-stream-view-type.json",
+                     "tools/aws/fetch_dynamodb_stream_view_type.py",
+                     "tools/aws/test_fetch_dynamodb_stream_view_type.py"):
+            self.calls.unlink(missing_ok=True)
+            result, calls = self.run_gate(self.changed_file(path + "\n"))
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(["dynamodb-stream-view-type-verify"], calls, path)
             self.assertIn(f"      - '{path}'\n", workflow, path)
 
     def test_the_iam_principal_types_check_covers_its_fetcher(self):

@@ -75,13 +75,13 @@ class CfnSchemaCoverageTest {
     private static final String DEFAULT_GAP_REASON = "accepted and ignored";
     private static final Path ROLLBACK_POLICY =
             Path.of("src/main/resources/cloudformation/rollback-policy.tsv");
-    private static final int UNCHECKED_ROLLBACK_POLICIES = 36;
+    private static final int UNCHECKED_ROLLBACK_POLICIES = 35;
     private static final Path REPLACEMENT_POLICY =
             Path.of("src/main/resources/cloudformation/replacement-policy.tsv");
     // These three counts only go down: a type moves to the engine, or its row is read.
-    private static final int PROVISIONER_ROWS = 38;
+    private static final int PROVISIONER_ROWS = 33;
     private static final int INLINE_ROWS = 19;
-    private static final int UNCHECKED_ROWS = 71;
+    private static final int UNCHECKED_ROWS = 70;
     private static final Path CHANGE_EXEMPT =
             Path.of("src/test/resources/cloudformation/change-exempt.tsv");
     private static final Path SCHEMA_SURFACE =
@@ -141,6 +141,10 @@ class CfnSchemaCoverageTest {
             "static\\s+final\\s+(?:List|Set)<String>\\s+"
                     + "((?![A-Z0-9_]*(?:UNSUPPORTED|NOT_STORED))[A-Z][A-Z0-9_]*)\\s*=\\s*"
                     + "((?:List|Set)\\.of\\([^;]*\\))\\s*;");
+    /** {@code static final Map<String, String> DEFAULTS = Map.of("A", "1", ...);}, whose keys are names. */
+    private static final Pattern NAME_MAP_CONSTANT = Pattern.compile(
+            "static\\s+final\\s+Map<String, String>\\s+([A-Z][A-Z0-9_]*)\\s*=\\s*Map\\.of\\(([^;]*)\\)\\s*;");
+    private static final Pattern MAP_ENTRY = Pattern.compile("(\"\\w+\")\\s*,\\s*\"[^\"]*\"");
     /**
      * Properties read by a helper class outside the provisioner source, credited to every type whose
      * reachable code calls the helper. Explicit on purpose: a row must never say "read elsewhere".
@@ -927,6 +931,13 @@ class CfnSchemaCoverageTest {
         while (list.find()) {
             inlined = inlined.replaceAll("(?<![\\w\"])" + list.group(1) + "(?![\\w\"])",
                     Matcher.quoteReplacement(list.group(2)));
+        }
+        Matcher map = NAME_MAP_CONSTANT.matcher(source);
+        while (map.find()) {
+            String names = MAP_ENTRY.matcher(map.group(2)).results().map(entry -> entry.group(1))
+                    .collect(Collectors.joining(", ", "List.of(", ")"));
+            inlined = inlined.replaceAll("(?<![\\w\"])" + map.group(1) + "\\.keySet\\(\\)",
+                    Matcher.quoteReplacement(names));
         }
         return inlined;
     }

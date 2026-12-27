@@ -21,6 +21,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
@@ -66,6 +67,7 @@ public final class RequestResources {
     /** The variables an ARN format takes from where the resource is, not from what the request names. */
     private static final Set<String> PLACED = Set.of("Partition", "Region", "Account");
     private static final Pattern ACCOUNT_ID = Pattern.compile("\\d{12}");
+    private static final Pattern REGION_NAME = Pattern.compile("[a-z0-9-]+");
     /** The values of a boolean member, which a handler reads letter case aside ({@code Boolean.parseBoolean}). */
     private static final Set<String> FLAG_VALUES = Set.of("true", "false");
     /** A catalog ID: the account it may lead with, then a colon and the path of nested catalogs after it. */
@@ -1073,9 +1075,73 @@ public final class RequestResources {
      * {@code RequestItems}, keyed by table.
      */
     public static boolean namedByMapKeys(String operation) {
+        return mapKeyedMember(operation).isPresent();
+    }
+
+    /**
+     * The map member of {@code operation}'s request whose keys name its resources, each key's entry the request for
+     * what the key names, as the request-resources table reads it: a DynamoDB {@code BatchGetItem}'s
+     * {@code RequestItems}. Empty for a request naming its resources otherwise.
+     */
+    public static Optional<String> mapKeyedMember(String operation) {
         List<RequestResourceMembers.Resource> resources = RequestResourceMembers.table().operations().get(operation);
-        return resources != null && resources.stream().anyMatch(resource -> resource.fill().values().stream()
-                .anyMatch(member -> member.map() && member.field() == null));
+        return resources == null ? Optional.empty() : resources.stream()
+                .flatMap(resource -> resource.fill().values().stream())
+                .filter(member -> member.map() && member.field() == null)
+                .map(RequestResourceMembers.Member::name)
+                .findFirst();
+    }
+
+    /**
+     * The one member of {@code operation}'s request every resource of it filled by name is filled from, as the
+     * request-resources table reads it: a DynamoDB {@code GetItem}'s or {@code Query}'s {@code TableName}, which a
+     * query's index is named with too, and {@code CreateTable}'s beside the source table its ARN names whole. Empty
+     * where those share no single member of the request itself.
+     */
+    public static Optional<String> namingMember(String operation) {
+        return sharedMember(RequestResourceMembers.table().operations().get(operation),
+                member -> member.list() || member.map() || member.field() != null ? null : member.name());
+    }
+
+    /**
+     * The one member of a part of {@code operation}'s request checked as {@code action} every resource it is checked on
+     * by name is filled from, within the part, as the request-resources table reads it: the {@code TableName} of a
+     * DynamoDB {@code TransactWriteItems} item checked as {@code dynamodb:ConditionCheckItem}. Empty where they share
+     * none.
+     */
+    public static Optional<String> partNamingMember(String operation, String action) {
+        return sharedMember(RequestResourceMembers.table().checkedAs().getOrDefault(operation, Map.of()).get(action),
+                member -> {
+            if (!member.list() || member.field() == null) {
+                return null;
+            }
+            RequestResourceMembers.Member innermost = member.field();
+            while (innermost.field() != null) {
+                innermost = innermost.field();
+            }
+            return innermost.name();
+        });
+    }
+
+    private static Optional<String> sharedMember(List<RequestResourceMembers.Resource> resources,
+                                                 Function<RequestResourceMembers.Member, String> named) {
+        if (resources == null || resources.isEmpty()) {
+            return Optional.empty();
+        }
+        Set<String> shared = null;
+        for (RequestResourceMembers.Resource resource : resources) {
+            if (resource.fill().isEmpty()) {
+                continue;
+            }
+            Set<String> names = new HashSet<>();
+            resource.fill().values().stream().map(named).filter(Objects::nonNull).forEach(names::add);
+            if (shared == null) {
+                shared = names;
+            } else {
+                shared.retainAll(names);
+            }
+        }
+        return shared != null && shared.size() == 1 ? Optional.of(shared.iterator().next()) : Optional.empty();
     }
 
     /**
@@ -1107,6 +1173,30 @@ public final class RequestResources {
     }
 
     /**
+     * The other ARN a policy names {@code resource} by for {@code action}, given in lower case ({@code
+     * suffixedFormats}): a CloudWatch Logs log group's with a trailing {@code :*}, which botocore says is the one "to
+     * refer to the ARN in IAM policies when specifying permissions for most API actions", or the one without it when
+     * {@code resource} has it; empty for an action or a resource no such suffix is documented for, and for an ARN
+     * naming no one resource by a name its type can have.
+     */
+    public static Optional<String> otherPolicyArn(String action, String resource) {
+        if (action == null || !AwsArnUtils.isArn(resource)) {
+            return Optional.empty();
+        }
+        for (RequestResourceMembers.SuffixedFormat format : RequestResourceMembers.table().suffixedFormats()) {
+            if (!format.actions().contains(action)) {
+                continue;
+            }
+            boolean suffixed = resource.endsWith(format.suffix());
+            String bare = suffixed ? resource.substring(0, resource.length() - format.suffix().length()) : resource;
+            if (format.names(bare)) {
+                return Optional.of(suffixed ? bare : bare + format.suffix());
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
      * The resource types the Service Reference lists each action of {@code namespace} as acting on, by the action's
      * name in lower case, action names not being case-sensitive ({@code policyActions}): what a resource policy of the
      * namespace may name as an action, and what each acts on. Empty for a namespace the table does not read.
@@ -1124,6 +1214,22 @@ public final class RequestResources {
         RequestResourceMembers.PolicyConditionKeys keys = RequestResourceMembers.table().policyConditionKeys()
                 .get(namespace);
         return keys != null && key != null && keys.lists(key);
+    }
+
+    /**
+     * The resource of a type a resource lies in, or is: its ARN, and the value that ARN gives each variable of the
+     * type's format, by the variable's name.
+     */
+    public record Within(String arn, Map<String, String> variables) {
+    }
+
+    /**
+     * The resource of {@code type} the resource {@code arn} names is or lies in, of the ARN's namespace, as the Service
+     * Reference gives their ARN formats: a DynamoDB index's table, or the table itself. Empty for an ARN of no one type
+     * of its namespace, or one whose format gives not every variable of {@code type}'s.
+     */
+    public static Optional<Within> within(String arn, String type) {
+        return RequestResourceMembers.table().within(arn, type);
     }
 
     /** Whether the Service Reference gives {@code namespace} each of {@code types}, by its ARN format. */
@@ -2289,12 +2395,17 @@ public final class RequestResources {
      * whose service mints an id after its name is the caller's resource {@code stored} finds under that name, or
      * else has that id open. A member the request leaves out that names its service's default of another type
      * ({@code defaults}) fills its variable from the ARN of that default, which {@code stored} gives in the caller's
-     * account: an ECS service a request names with no cluster is on the default cluster.
+     * account: an ECS service a request names with no cluster is on the default cluster. A resource whose
+     * {@code region} member gives its Region is the one the others name, in that Region ({@link #inItsRegion}).
      */
     private static void fill(Set<String> arns, RequestResourceMembers.Resource resource,
                              Map<String, RequestResourceMembers.ArnFormat> formats, Map<String, String> form,
                              JsonNode body, String partition, String region, String accountId,
                              StoredResourceArns stored) {
+        if (resource.region() != null) {
+            inItsRegion(arns, resource, formats, form, body, partition, region, accountId, stored);
+            return;
+        }
         RequestResourceMembers.ArnFormat format = formats.get(resource.types().getFirst());
         String account = accountOf(resource, form, body, accountId);
         if (account == null) {
@@ -2549,6 +2660,28 @@ public final class RequestResources {
     static String withoutTypePath(String value, String type) {
         String path = "/" + type + "/";
         return value.length() > path.length() && value.startsWith(path) ? value.substring(path.length()) : value;
+    }
+
+    /**
+     * The ARNs of a resource in the Region its {@code region} member gives: those its other members name, found in the
+     * request's Region, each in that one. A multi-Region KMS key has one key ID in every Region, so the replica a
+     * request names by its {@code PrimaryRegion} is the key its {@code KeyId} names there. None when the member gives no
+     * Region name, which its handler refuses.
+     */
+    private static void inItsRegion(Set<String> arns, RequestResourceMembers.Resource resource,
+                                    Map<String, RequestResourceMembers.ArnFormat> formats, Map<String, String> form,
+                                    JsonNode body, String partition, String region, String accountId,
+                                    StoredResourceArns stored) {
+        List<String> given = isNull(body, resource.region()) ? List.of() : values(form, body, resource.region());
+        if (given.isEmpty() || !REGION_NAME.matcher(given.getFirst()).matches()) {
+            return;
+        }
+        Set<String> named = new LinkedHashSet<>();
+        fill(named, resource.withRegion(null), formats, form, body, partition, region, accountId, stored);
+        named.stream().map(AwsArnUtils::parse)
+                .map(arn -> new AwsArnUtils.Arn(arn.partition(), arn.service(), given.getFirst(), arn.accountId(),
+                        arn.resource()).toString())
+                .forEach(arns::add);
     }
 
     /**

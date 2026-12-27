@@ -42,6 +42,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -198,6 +199,23 @@ class IamRestRouteEnforcementIntegrationTest {
         String user = user("route-scheduler-scope");
         policy(user, allow("s3:*", "*"));
         refused(as(user, "s3").get("/schedules/route-schedule-" + suffix()).then(), "scheduler:GetSchedule");
+    }
+
+    @Test
+    void aRefusedScheduleRequestIsWrittenAsSchedulerWritesItsErrors() {
+        String user = user("route-scheduler-body");
+        policy(user, allow("s3:*", "*"));
+        as(user, "scheduler").get("/schedules/route-schedule-" + suffix()).then().statusCode(403)
+                .header("x-amzn-ErrorType", startsWith("AccessDeniedException:"))
+                .body("$", hasKey("Context")).body("Context", nullValue())
+                .body("$", not(hasKey("__type")))
+                .body("Message", containsString("scheduler:GetSchedule"));
+        as(user, "scheduler").urlEncodingEnabled(false)
+                .get("/tags/" + encoded(scheduleGroup("route-group-" + suffix()))).then().statusCode(403)
+                .header("x-amzn-ErrorType", startsWith("AccessDeniedException:"))
+                .body("$", hasKey("Context")).body("Context", nullValue())
+                .body("$", not(hasKey("__type")))
+                .body("Message", containsString("scheduler:ListTagsForResource"));
     }
 
     @Test
@@ -3828,6 +3846,12 @@ class IamRestRouteEnforcementIntegrationTest {
         policy(user, allow("iot:Publish", "arn:aws:iot:us-east-1:" + ACCOUNT + ":topic/" + topic));
         as(user, "iotdata").body("{}").post("/topics/" + topic).then().statusCode(200);
         refused(as(user, "iotdata").body("{}").post("/topics/other-" + topic).then(), "iot:Publish");
+
+        // A message with the RETAIN flag set needs iot:RetainPublish on its topic too.
+        as(user, "iotdata").body("{}").post("/topics/" + topic + "?retain=false").then().statusCode(200);
+        refused(as(user, "iotdata").body("{}").post("/topics/" + topic + "?retain=true").then(), "iot:RetainPublish");
+        policy(user, allow("iot:*", "arn:aws:iot:us-east-1:" + ACCOUNT + ":topic/" + topic));
+        as(user, "iotdata").body("{}").post("/topics/" + topic + "?retain=true").then().statusCode(200);
     }
 
     @Test
