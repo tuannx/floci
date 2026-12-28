@@ -7,9 +7,13 @@ import io.floci.aws.services.account.AccountController;
 import io.floci.aws.services.amazonmq.AmazonMqController;
 import io.floci.aws.services.amplify.AmplifyController;
 import io.floci.aws.services.amplify.AmplifySiteController;
+import io.floci.aws.services.amplifybackend.AmplifyBackendController;
+import io.floci.aws.services.amplifygen3.AmplifyGen3Controller;
+import io.floci.aws.services.amplifyuibuilder.AmplifyUiBuilderController;
 import io.floci.aws.services.apigateway.ApiGatewayController;
 import io.floci.aws.services.appconfig.AppConfigController;
 import io.floci.aws.services.appconfig.AppConfigDataController;
+import io.floci.aws.services.appintegrations.AppIntegrationsApplicationsController;
 import io.floci.aws.services.appintegrations.AppIntegrationsController;
 import io.floci.aws.services.appsync.AppSyncController;
 import io.floci.aws.services.appsync.graphql.AppSyncExecutionController;
@@ -135,6 +139,7 @@ import io.floci.aws.services.ses.SesIdentityController;
 import io.floci.aws.services.ses.SesImportJobController;
 import io.floci.aws.services.ses.SesInsightsController;
 import io.floci.aws.services.ses.SesMetricsController;
+import io.floci.aws.services.ses.SesMultiRegionEndpointController;
 import io.floci.aws.services.ses.SesRecommendationController;
 import io.floci.aws.services.ses.SesReputationEntityController;
 import io.floci.aws.services.ses.SesSendController;
@@ -148,6 +153,7 @@ import io.floci.aws.services.ssooidc.SsoOidcController;
 import io.floci.aws.services.ssoportal.SsoPortalController;
 import io.floci.aws.services.swf.model.SwfConstants;
 import io.floci.aws.services.xray.XrayController;
+import io.floci.aws.services.xray.XraySettingsController;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
@@ -257,6 +263,9 @@ public class ResolvedServiceCatalog implements StorageCatalog {
                         5000L, AwsNamespaces.RDS, ServiceProtocol.QUERY,
                         protocols(ServiceProtocol.QUERY),
                         Set.of(), Set.of("rds"), Set.of(), Set.of()),
+                descriptor("pi", "pi", config.services().pi().enabled() && config.services().rds().enabled(), false,
+                        null, null, 5000L, null, ServiceProtocol.JSON, protocols(ServiceProtocol.JSON),
+                        Set.of("PerformanceInsightsv20180227."), Set.of("pi"), Set.of(), Set.of()),
                 descriptor("rds-data", "rds-data",
                         config.services().rds().enabled() && config.services().rdsData().enabled(), true,
                         null, null, 5000L, null, ServiceProtocol.REST_JSON,
@@ -441,7 +450,7 @@ public class ResolvedServiceCatalog implements StorageCatalog {
                                 SesSendController.class,
                                 SesSuppressionController.class, SesTagController.class,
                                 SesTemplateController.class, SesImportJobController.class,
-                                SesTenantController.class)),
+                                SesTenantController.class, SesMultiRegionEndpointController.class)),
                 descriptor("es", "opensearch", config.services().opensearch().enabled(), true,
                         "opensearch", storageMode(config.storage().services().opensearch().mode(), config.storage().mode()),
                         config.storage().services().opensearch().flushIntervalMs(), null, ServiceProtocol.REST_JSON,
@@ -845,11 +854,11 @@ public class ResolvedServiceCatalog implements StorageCatalog {
                         "appintegrations", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON),
                         Set.of(), Set.of("app-integrations"), Set.of(),
-                        Set.of(AppIntegrationsController.class)),
+                        Set.of(AppIntegrationsController.class, AppIntegrationsApplicationsController.class)),
                 descriptor("xray", "xray", config.services().xray().enabled(), true,
                         "xray", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON),
-                        Set.of(), Set.of("xray"), Set.of(), Set.of(XrayController.class)),
+                        Set.of(), Set.of("xray"), Set.of(), Set.of(XrayController.class, XraySettingsController.class)),
                 descriptor("dlm", "dlm", config.services().dlm().enabled(), true,
                         "dlm", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON),
@@ -867,6 +876,18 @@ public class ResolvedServiceCatalog implements StorageCatalog {
                         protocols(ServiceProtocol.REST_JSON),
                         Set.of(), Set.of("amplify"), Set.of(),
                         Set.of(AmplifyController.class, AmplifySiteController.class)),
+                descriptor("amplifybackend", "amplifybackend", config.services().amplifybackend().enabled(), true,
+                        "amplifybackend", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
+                        protocols(ServiceProtocol.REST_JSON),
+                        Set.of(), Set.of("amplifybackend"), Set.of(), Set.of(AmplifyBackendController.class)),
+                descriptor("amplifygen3", "amplifygen3", config.services().amplifygen3().enabled(), true,
+                        "amplifygen3", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
+                        protocols(ServiceProtocol.REST_JSON),
+                        Set.of(), Set.of("amplifygen3"), Set.of(), Set.of(AmplifyGen3Controller.class)),
+                descriptor("amplifyuibuilder", "amplifyuibuilder", config.services().amplifyuibuilder().enabled(), true,
+                        "amplifyuibuilder", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
+                        protocols(ServiceProtocol.REST_JSON),
+                        Set.of(), Set.of("amplifyuibuilder"), Set.of(), Set.of(AmplifyUiBuilderController.class)),
                 descriptor("cognito-identity", "cognitoidentity",
                         config.services().cognitoidentity().enabled(), true,
                         "cognitoidentity", config.storage().mode(), 5000L, null, ServiceProtocol.JSON,

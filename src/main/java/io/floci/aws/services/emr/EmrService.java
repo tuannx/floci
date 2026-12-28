@@ -14,6 +14,7 @@ import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestScopes;
+import io.floci.aws.core.common.SignedMarkers;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.common.SparkConnectEndpoint;
 import io.floci.aws.core.common.SparkConnectProxy;
@@ -59,6 +60,7 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.security.SecureRandom;
@@ -187,6 +189,10 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     private final AccountAwareStorageBackend<EmrSession> sessionStore;
     // A security configuration is Regional: keyed by Region and name (securityConfigurationKey).
     private final AccountAwareStorageBackend<SecurityConfiguration> secConfigStore;
+    // Held while a security configuration is created or deleted, so two calls for one name do not both find it free.
+    private final Object securityConfigurationLock = new Object();
+    // The Markers ListSecurityConfigurations gives, signed, so one no call gave is refused.
+    private final SignedMarkers securityConfigurationMarkers = new SignedMarkers();
     // Block public access is an account setting per Region, so this store is keyed by Region.
     private final StorageBackend<String, EmrBlockPublicAccess> blockPublicAccessStore;
     private final RegionResolver regionResolver;
@@ -334,6 +340,16 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     // is 100. With earlier releases, the maximum is 256 steps per request" ("Cancel steps"). No source gives AWS's
     // answer to any of them, so their words are Floci's.
     private static final int MAX_STEP_CONCURRENCY = 256;
+    // What EMR answers for a security configuration it refuses, and for a name none has, and how many
+    // ListSecurityConfigurations gives at a time: AWS's evaluation suite, which records each against AWS
+    // (behavioral/emr: a hop limit past 64 drew "Invalid security configuration; ..." with this ErrorCode, a name
+    // none has 'Security configuration with name "<name>" does not exist.' with ResourceNotFound, and "A page holds 50
+    // configurations and takes no page size").
+    private static final String INVALID_SECURITY_CONFIGURATION = "INVALID_SECURITY_CONFIGURATION";
+    private static final int SECURITY_CONFIGURATIONS_PAGE = 50;
+    // A security configuration's S3 EncryptionMode, as EMR lists them refusing another: "allowed values: [SSE-S3,
+    // SSE-KMS, CSE-KMS, CSE-Custom]" (the suite).
+    private static final List<String> S3_ENCRYPTION_MODES = List.of("SSE-S3", "SSE-KMS", "CSE-KMS", "CSE-Custom");
     private static final int MAX_ACTIVE_STEPS = 256;
     private static final int MAX_CANCELLED_STEPS = 256;
     private static final int MAX_CANCELLED_STEPS_FROM_7_14 = 100;
@@ -725,8 +741,10 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
                     && secConfigStore.get(securityConfigurationKey(region, cluster.getSecurityConfiguration()))
                     .isEmpty()) {
                 throw new AwsException("ValidationException",
-                        "Security configuration does not exist: " + cluster.getSecurityConfiguration(), 400);
+                        noSecurityConfiguration(cluster.getSecurityConfiguration()).getMessage(), 400);
             }
+            Optional<JsonNode> security = securityConfigurationJson(region, cluster.getSecurityConfiguration());
+            checkKerberos(security.orElseGet(SNAPSHOT_MAPPER::createObjectNode), cluster);
             // A security configuration applies to the cluster as it is created: deleting or reusing its name later
             // changes nothing about the cluster.
             cluster.setRuntimeRoleEnabled(runtimeRoleEnabled(region, cluster.getSecurityConfiguration()));
@@ -738,6 +756,9 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
             if (cluster.getReleaseLabel() == null) {
                 cluster.setReleaseLabel(defaultReleaseLabel);
             }
+            cluster.setSecurityConfigurations(security.map(json -> encryptionConfigurations(json,
+                    cluster.getReleaseLabel())).orElse(null));
+            cluster.setTlsCertificates(security.map(EmrService::pemCertificates).orElse(null));
             // RunJobFlow "uses the latest validated Amazon Linux release" where none is asked for, and DescribeCluster
             // shows it: the latest its release lists, or none where Floci's catalog lists none for it.
             if (cluster.getOsReleaseLabel() == null) {
@@ -1288,38 +1309,63 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     }
 
     /**
-     * The web interfaces of a cluster's primary node an on-cluster application UI link opens, by port, and the name
-     * its daemons write into the links of their pages, the node's private DNS name.
+     * The web interfaces of a cluster's primary node an on-cluster application UI link opens, by port, those of them
+     * that serve HTTPS, {@code tlsPorts}, and the name its daemons write into the links of their pages, the node's
+     * private DNS name.
      */
-    public record WebInterfaces(String primaryHost, Set<Integer> ports) {
+    public record WebInterfaces(String primaryHost, Set<Integer> ports, Set<Integer> tlsPorts) {
+
+        /** Web interfaces that serve HTTP alone. */
+        public WebInterfaces(String primaryHost, Set<Integer> ports) {
+            this(primaryHost, ports, Set.of());
+        }
     }
 
     /**
      * The web interfaces Floci serves of a cluster's primary node, where it runs YARN there, in the docker runner
      * mode: its ResourceManager, its MapReduce JobHistory server, where the node works its NodeManager, on a cluster
      * with Spark its Spark History Server, and on one with Hadoop its YARN timeline server, and with Tez its Tez UI;
-     * empty elsewhere.
+     * empty elsewhere. Those of YARN serve HTTPS, on their HTTPS ports, where the node's YARN does, and the JobHistory
+     * server's, the Spark History Server's and the Tez UI where they do ({@link EmrClusterStorage#yarnHttps}, {@link
+     * EmrClusterStorage#jobHistoryHttps}, {@link ClusterStorage.Yarn#sparkHistoryHttps}, {@link
+     * ClusterStorage.Yarn#tezUiHttps}).
      */
     public Optional<WebInterfaces> webInterfaces(EmrCluster cluster) {
         if (!runsOnClusters() || !runsYarn(cluster)) {
             return Optional.empty();
         }
-        Set<Integer> ports = new LinkedHashSet<>(List.of(EmrClusterStorage.RESOURCE_MANAGER_WEB_PORT,
-                EmrServerlessSparkRunner.JOB_HISTORY_WEB_PORT));
         ClusterStorage.Yarn yarn = yarnOf(cluster);
+        Set<Integer> ports = new LinkedHashSet<>(List.of(EmrClusterStorage.RESOURCE_MANAGER_WEB_PORT,
+                EmrClusterStorage.jobHistoryWebPort(yarn)));
+        Set<Integer> yarnPorts = new LinkedHashSet<>(List.of(EmrClusterStorage.RESOURCE_MANAGER_WEB_PORT));
         if (yarn.primaryWorks()) {
-            ports.add(EmrClusterStorage.NODE_MANAGER_WEB_PORT);
+            ports.add(EmrClusterStorage.nodeManagerWebPort(yarn));
+            yarnPorts.add(EmrClusterStorage.nodeManagerWebPort(yarn));
         }
         if (yarn.sparkHistory()) {
-            ports.add(EmrServerlessSparkRunner.SPARK_HISTORY_WEB_PORT);
+            ports.add(EmrClusterStorage.sparkHistoryWebPort(yarn));
         }
         if (yarn.timelineServer()) {
             ports.add(EmrClusterStorage.TIMELINE_WEB_PORT);
+            yarnPorts.add(EmrClusterStorage.TIMELINE_WEB_PORT);
         }
         if (yarn.tezUi()) {
             ports.add(EmrClusterStorage.TEZ_UI_PORT);
         }
-        return Optional.of(new WebInterfaces(masterPrivateDnsName(cluster), Set.copyOf(ports)));
+        Set<Integer> tlsPorts = new LinkedHashSet<>();
+        if (EmrClusterStorage.yarnHttps(yarn)) {
+            tlsPorts.addAll(yarnPorts);
+        }
+        if (EmrClusterStorage.jobHistoryHttps(yarn)) {
+            tlsPorts.add(EmrServerlessSparkRunner.JOB_HISTORY_HTTPS_PORT);
+        }
+        if (yarn.sparkHistoryHttps()) {
+            tlsPorts.add(EmrServerlessSparkRunner.SPARK_HISTORY_HTTPS_PORT);
+        }
+        if (yarn.tezUiHttps()) {
+            tlsPorts.add(EmrClusterStorage.TEZ_UI_PORT);
+        }
+        return Optional.of(new WebInterfaces(masterPrivateDnsName(cluster), Set.copyOf(ports), Set.copyOf(tlsPorts)));
     }
 
     /** Where Floci reaches a web interface's port on the cluster's primary node, once the node is ready. */
@@ -2742,7 +2788,243 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
                 return fleetConfigurations(cluster, fleet);
             }
         }
-        return cluster.getConfigurations();
+        return clusterConfigurations(cluster);
+    }
+
+    // The value that sets an S3A setting to none for a bucket, in place of the one it would take from the rest: a
+    // space, as Hadoop drops a property with an empty value from a site file, while S3A takes a blank one as none
+    // (measured on the S3A of the emr-7.5.0 and emr-6.15.0 images).
+    private static final String S3A_BLANK = " ";
+
+    /**
+     * The configurations every node of a cluster runs with before its group's or fleet's: its Configurations, over
+     * those its security configuration gave it as it was created ({@link #encryptionConfigurations}), which EMR
+     * sets on the cluster itself, so a setting the cluster's Configurations name takes their place.
+     */
+    static String clusterConfigurations(EmrCluster cluster) {
+        String security = cluster.getSecurityConfigurations();
+        if (security == null) {
+            return cluster.getConfigurations();
+        }
+        return cluster.getConfigurations() == null ? security
+                : mergedConfigurations(security, cluster.getConfigurations());
+    }
+
+    /**
+     * What local disk encryption turns on in a cluster's HDFS: "Data encryption on HDFS block data transfer is set to
+     * true and is configured to use AES 256 encryption" (Management Guide, "Encryption options"), Hadoop's {@code
+     * dfs.encrypt.data.transfer} with its one AES cipher suite and a 256-bit key, which needs block access tokens: the
+     * release image's HDFS without them has its clients skip the encrypted handshake its DataNodes ask for, and
+     * refuses their writes. Its other one, "Secure Hadoop RPC is set to Privacy", "requires that Kerberos
+     * authentication is enabled" ("Encryption in transit"), and Floci runs no KDC.
+     */
+    static final Map<String, String> HDFS_TRANSFER_ENCRYPTION = hdfsTransferEncryption();
+
+    private static Map<String, String> hdfsTransferEncryption() {
+        Map<String, String> site = new LinkedHashMap<>();
+        site.put("dfs.encrypt.data.transfer", "true");
+        site.put("dfs.encrypt.data.transfer.cipher.suites", "AES/CTR/NoPadding");
+        site.put("dfs.encrypt.data.transfer.cipher.key.bitlength", "256");
+        site.put("dfs.block.access.token.enable", "true");
+        return Collections.unmodifiableMap(site);
+    }
+
+    /**
+     * What in-transit encryption turns on in a cluster's Spark: "spark.authenticate is automatically set to true and
+     * uses AES-based encryption for RPC connections" (Management Guide, "Understanding in-transit encryption"), which
+     * is Spark's {@code spark.network.crypto.enabled}, "AES-based RPC encryption" (Spark's "Security"), on the
+     * connections of its driver and executors, which need no certificate. Spark makes an application's secret itself on
+     * YARN and in local mode, and its driver and executors then authenticate with its AES-based protocol rather than
+     * SASL (measured on the emr-7.5.0 image's Spark, with executors in JVMs of their own).
+     */
+    static final Map<String, String> SPARK_RPC_ENCRYPTION = sparkRpcEncryption();
+
+    private static Map<String, String> sparkRpcEncryption() {
+        Map<String, String> defaults = new LinkedHashMap<>();
+        defaults.put("spark.authenticate", "true");
+        defaults.put("spark.network.crypto.enabled", "true");
+        return Collections.unmodifiableMap(defaults);
+    }
+
+    /**
+     * What in-transit encryption turns on in MapReduce's shuffle, which each node's NodeManager serves on port 13562,
+     * "TLS" from emr-4.8.0 (Management Guide, "Understanding in-transit encryption"): the NodeManagers read it as they
+     * start, and a job's reducers as they fetch its maps' output, each with the certificates the node holds
+     * ({@link EmrTlsCertificates}).
+     */
+    static final String SHUFFLE_SSL = "mapreduce.shuffle.ssl.enabled";
+
+    /**
+     * What in-transit encryption turns on in a cluster's HDFS web servers: "The Hadoop name node, data node, and
+     * journal node all support TLS by default if in-transit encryption is enabled" (Management Guide, "Understanding
+     * in-transit encryption"), the NameNode's on port 9871 and each DataNode's on 9865 from emr-4.8.0, beside their
+     * HTTP ones, 9870 and 9864, which its "View web interfaces hosted on Amazon EMR clusters" lists with them as
+     * "available on all clusters": Hadoop's {@code HTTP_AND_HTTPS} ({@link #HDFS_HTTP_AND_HTTPS}), with the
+     * certificates each node holds ({@link EmrTlsCertificates}). Its {@code HTTPS_ONLY} would close the HTTP ones
+     * (measured on the emr-7.5.0 Hive image's HDFS).
+     */
+    static final String HDFS_HTTP_POLICY = "dfs.http.policy";
+    static final String HDFS_HTTP_AND_HTTPS = "HTTP_AND_HTTPS";
+
+    /**
+     * What in-transit encryption turns on in a cluster's YARN web servers from emr-7.3.0: the ResourceManager's on port
+     * 8088, each NodeManager's on 8044 and the timeline server's on 8188 serve "TLS" (Management Guide, "Understanding
+     * in-transit encryption"), and "To disable HTTPS for the YARN web application endpoints, configure
+     * yarn.http.policy = HTTP_ONLY": Hadoop's {@code HTTPS_ONLY} ({@link #HTTPS_ONLY}), its HTTP ones closed, with the
+     * certificates each node holds ({@link EmrTlsCertificates}). The guide's ports are the ResourceManager's and the
+     * timeline server's HTTP ones, which their HTTPS addresses take on Floci's nodes (measured on the emr-7.5.0
+     * image's YARN).
+     */
+    static final String YARN_HTTP_POLICY = "yarn.http.policy";
+
+    /**
+     * What in-transit encryption turns on in a cluster's Spark History Server from emr-5.3.0: it serves "TLS" on port
+     * 18480 (Management Guide, "Understanding in-transit encryption"), Spark's {@code historyServer} namespace of its
+     * TLS settings, with the certificates the primary node holds ({@link EmrTlsCertificates}). Spark serves HTTPS on
+     * its HTTP port plus 400, 18480, and answers its HTTP one, 18080, with a redirect there (measured on the emr-7.5.0
+     * image's Spark 3.5.2).
+     */
+    static final String SPARK_HISTORY_SSL_PREFIX = "spark.ssl.historyServer.";
+    static final String SPARK_HISTORY_SSL = SPARK_HISTORY_SSL_PREFIX + "enabled";
+
+    /**
+     * Where a cluster's Spark applications tell YARN their history is once they end, which YARN's links to them lead
+     * to. On a cluster with in-transit encryption it "is currently using port 18080, which prevents access to spark
+     * application UI using YARN tracking URL. Affects Version: EMR - 7.3.0 to EMR - 7.9.0" (Management Guide,
+     * "Understanding in-transit encryption"), as YARN's links go over HTTPS from emr-7.3.0; from emr-7.10.0 it is the
+     * guide's own fix, the History Server's HTTPS port on the primary node, whose name Spark reads from its YARN
+     * configuration.
+     */
+    static final String SPARK_HISTORY_ADDRESS = "spark.yarn.historyServer.address";
+    static final String SPARK_HISTORY_HTTPS_ADDRESS = "${hadoopconf-yarn.resourcemanager.hostname}:"
+            + EmrServerlessSparkRunner.SPARK_HISTORY_HTTPS_PORT;
+
+    /**
+     * The same in its MapReduce JobHistory server's, on port 19890 from emr-7.3.0: "Hadoop MapReduce, job history
+     * server, and MapReduce shuffle all support TLS by default when in-transit encryption is enabled" ("Understanding
+     * in-transit encryption").
+     */
+    static final String JOB_HISTORY_HTTP_POLICY = "mapreduce.jobhistory.http.policy";
+    static final String HTTPS_ONLY = "HTTPS_ONLY";
+
+    /**
+     * Where a security configuration's in-transit encryption has its certificates, a zip file of PEM files in S3, as
+     * an s3:// path or an S3 ARN: "If PEM is specified, S3Object must be a reference to the location in Amazon S3 of a
+     * zip file containing the certificates" (Management Guide, "Create a security configuration"); empty where it
+     * names none, which its nodes then fail to start with (EmrTlsCertificates#object). Null where in-transit
+     * encryption is off, or its certificates are another provider's, EMR's own or a custom provider's, which Floci
+     * does not make.
+     */
+    static String pemCertificates(JsonNode securityConfiguration) {
+        JsonNode encryption = securityConfiguration.path("EncryptionConfiguration");
+        JsonNode certificates = encryption.path("InTransitEncryptionConfiguration")
+                .path("TLSCertificateConfiguration");
+        JsonNode provider = certificates.path("CertificateProviderType");
+        if (!JsonNodes.asBoolean(encryption.path("EnableInTransitEncryption"), false) || !provider.isString()
+                || !"PEM".equals(provider.stringValue())) {
+            return null;
+        }
+        JsonNode location = certificates.path("S3Object");
+        return location.isString() ? location.stringValue() : "";
+    }
+
+    /**
+     * The configurations a security configuration gives a cluster's nodes for its encryption, raw JSON; null where it
+     * gives none. Its in-transit encryption gives {@code spark-defaults} {@link #SPARK_RPC_ENCRYPTION}, and with PEM
+     * certificates ({@link #pemCertificates}) {@code mapred-site} {@link #SHUFFLE_SSL} and {@code hdfs-site} {@link
+     * #HDFS_HTTP_POLICY}, from emr-5.3.0, {@code releaseLabel}'s, {@code spark-defaults} {@link #SPARK_HISTORY_SSL},
+     * with {@link #SPARK_HISTORY_ADDRESS} from emr-7.10.0, and from emr-7.3.0 {@code yarn-site} {@link
+     * #YARN_HTTP_POLICY} and {@code mapred-site} {@link #JOB_HISTORY_HTTP_POLICY}; the TLS of the other endpoints its
+     * certificates are for is not applied. Its {@code
+     * AtRestEncryptionConfiguration.LocalDiskEncryptionConfiguration} gives {@code hdfs-site} {@link
+     * #HDFS_TRANSFER_ENCRYPTION}. Its {@code S3EncryptionConfiguration} applies "when
+     * EnableAtRestEncryption is true" and encrypts what EMRFS writes to S3 (Management Guide, "Create a security
+     * configuration"); Floci's nodes write S3 through S3A, so its {@code SSE-S3} and {@code SSE-KMS} become S3A's
+     * {@code fs.s3a.encryption.algorithm}, {@code AES256} or {@code SSE-KMS}, and {@code fs.s3a.encryption.key}, the
+     * {@code AwsKmsKey}, in {@code core-site}, and each of its {@code Overrides} the same for its {@code BucketName},
+     * an {@code SSE-S3} bucket with a blank key ({@link #S3A_BLANK}), as S3A refuses {@code AES256} with the key it
+     * would otherwise take from the rest. {@code CSE-KMS} and {@code CSE-Custom}, "in the EMRFS client on your
+     * cluster", give none, and a bucket that asks for them a blank algorithm and key, so it is written without the
+     * rest's: S3A has no client-side encryption in the images Floci runs.
+     */
+    static String encryptionConfigurations(JsonNode securityConfiguration, String releaseLabel) {
+        JsonNode encryption = securityConfiguration.path("EncryptionConfiguration");
+        ArrayNode configurations = SNAPSHOT_MAPPER.createArrayNode();
+        if (JsonNodes.asBoolean(encryption.path("EnableAtRestEncryption"), false)) {
+            addAtRestEncryption(configurations, encryption.path("AtRestEncryptionConfiguration"));
+        }
+        ObjectNode sparkDefaults = null;
+        if (JsonNodes.asBoolean(encryption.path("EnableInTransitEncryption"), false)) {
+            sparkDefaults = configurations.addObject().put("Classification", "spark-defaults")
+                    .putObject("Properties");
+            SPARK_RPC_ENCRYPTION.forEach(sparkDefaults::put);
+        }
+        if (pemCertificates(securityConfiguration) != null) {
+            if (sparkDefaults != null && releaseAtLeast(releaseLabel, 5, 3, 0)) {
+                sparkDefaults.put(SPARK_HISTORY_SSL, "true");
+                if (releaseAtLeast(releaseLabel, 7, 10, 0)) {
+                    sparkDefaults.put(SPARK_HISTORY_ADDRESS, SPARK_HISTORY_HTTPS_ADDRESS);
+                }
+            }
+            boolean yarnWeb = releaseAtLeast(releaseLabel, 7, 3, 0);
+            ObjectNode mapredSite = configurations.addObject().put("Classification", "mapred-site")
+                    .putObject("Properties").put(SHUFFLE_SSL, "true");
+            if (yarnWeb) {
+                mapredSite.put(JOB_HISTORY_HTTP_POLICY, HTTPS_ONLY);
+            }
+            configurations.addObject().put("Classification", "hdfs-site").putObject("Properties")
+                    .put(HDFS_HTTP_POLICY, HDFS_HTTP_AND_HTTPS);
+            if (yarnWeb) {
+                configurations.addObject().put("Classification", "yarn-site").putObject("Properties")
+                        .put(YARN_HTTP_POLICY, HTTPS_ONLY);
+            }
+        }
+        return configurations.isEmpty() ? null : configurations.toString();
+    }
+
+    // Adds to configurations those encryption at rest, atRest, gives a cluster (encryptionConfigurations).
+    private static void addAtRestEncryption(ArrayNode configurations, JsonNode atRest) {
+        JsonNode s3 = atRest.path("S3EncryptionConfiguration");
+        Map<String, String> site = new LinkedHashMap<>();
+        putS3aEncryption(site, "fs.s3a.", s3);
+        for (JsonNode override : s3.path("Overrides")) {
+            String bucket = JsonNodes.asText(override.path("BucketName"), null);
+            String prefix = "fs.s3a.bucket." + bucket + ".";
+            if (bucket != null && !putS3aEncryption(site, prefix, override)) {
+                site.put(prefix + "encryption.algorithm", S3A_BLANK);
+                site.put(prefix + "encryption.key", S3A_BLANK);
+            }
+        }
+        if (!site.isEmpty()) {
+            ObjectNode properties = configurations.addObject().put("Classification", "core-site")
+                    .putObject("Properties");
+            site.forEach(properties::put);
+        }
+        if (atRest.path("LocalDiskEncryptionConfiguration").isObject()) {
+            ObjectNode properties = configurations.addObject().put("Classification", "hdfs-site")
+                    .putObject("Properties");
+            HDFS_TRANSFER_ENCRYPTION.forEach(properties::put);
+        }
+    }
+
+    // Puts the S3A settings, under prefix, of an S3 encryption's EncryptionMode and AwsKmsKey in site, and says whether
+    // it had any: none for a client-side mode.
+    private static boolean putS3aEncryption(Map<String, String> site, String prefix, JsonNode encryption) {
+        String mode = JsonNodes.asText(encryption.path("EncryptionMode"), "");
+        if ("SSE-S3".equals(mode)) {
+            site.put(prefix + "encryption.algorithm", "AES256");
+            site.put(prefix + "encryption.key", S3A_BLANK);
+            return true;
+        }
+        if ("SSE-KMS".equals(mode)) {
+            site.put(prefix + "encryption.algorithm", "SSE-KMS");
+            String key = JsonNodes.asText(encryption.path("AwsKmsKey"), null);
+            if (key != null) {
+                site.put(prefix + "encryption.key", key);
+            }
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -2777,10 +3059,11 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
         return null;
     }
 
-    // The cluster's configurations with a group's or an instance type config's own over them; the cluster's alone
-    // where it has none.
+    // The cluster's configurations (clusterConfigurations) with a group's or an instance type config's own over them;
+    // the cluster's alone where it has none.
     private static String overClusters(EmrCluster cluster, String own) {
-        return own == null ? cluster.getConfigurations() : mergedConfigurations(cluster.getConfigurations(), own);
+        String configurations = clusterConfigurations(cluster);
+        return own == null ? configurations : mergedConfigurations(configurations, own);
     }
 
     /**
@@ -3012,52 +3295,120 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
         if (name == null || name.isBlank()) {
             throw new AwsException("InvalidRequestException", "Name is required.", 400);
         }
-        if (json != null && !isJsonObject(json)) {
-            // A configuration that is no JSON object could not be read when a cluster names it; no source gives AWS's
-            // refusal, so the wording is Floci's.
-            throw new AwsException("InvalidRequestException", "SecurityConfiguration must be a JSON object.", 400);
-        }
         if (json != null) {
-            checkInstanceMetadataService(rawJson(json).path("InstanceMetadataServiceConfiguration"));
+            checkSecurityConfiguration(json);
         }
         String key = securityConfigurationKey(region, name);
-        if (secConfigStore.get(key).isPresent()) {
-            throw new AwsException("InvalidRequestException",
-                    "Security configuration already exists: " + name, 400);
+        synchronized (securityConfigurationLock) {
+            Optional<SecurityConfiguration> stored = secConfigStore.get(key);
+            if (stored.isPresent()) {
+                // The same configuration again is accepted, leaving the one created; another under its name is
+                // refused (the suite). The same members in another order or spacing are the same, as for a retry.
+                if (sameRequest(stored.get().getSecurityConfiguration(), json)) {
+                    return stored.get();
+                }
+                throw new AwsException("InvalidRequestException",
+                        "SecurityConfiguration with name '" + name + "' already exists.", 400);
+            }
+            SecurityConfiguration sc = new SecurityConfiguration();
+            sc.setName(name);
+            sc.setSecurityConfiguration(json);
+            sc.setCreationDateTime(Instant.now());
+            secConfigStore.put(key, sc);
+            return sc;
         }
-        SecurityConfiguration sc = new SecurityConfiguration();
-        sc.setName(name);
-        sc.setSecurityConfiguration(json);
-        sc.setCreationDateTime(Instant.now());
-        secConfigStore.put(key, sc);
-        return sc;
+    }
+
+    /**
+     * A security configuration as EMR checks it, with its words, which AWS's evaluation suite records: JSON it cannot
+     * read, "Malformed Json string."; an S3 EncryptionMode other than the four it lists; SSE-KMS or CSE-KMS without
+     * an AwsKmsKey; CSE-Custom without its S3Object and EncryptionKeyProviderClass, which the Management Guide's
+     * "Create a security configuration" also has each needing; and its instance metadata settings past the guide's
+     * bounds ({@link #checkInstanceMetadataService}). JSON other than an object, which no cluster could read, has the
+     * words of JSON EMR cannot read, and each Overrides entry is checked as the configuration's own S3 encryption is,
+     * Floci's readings.
+     */
+    private static void checkSecurityConfiguration(String json) {
+        if (!isJsonObject(json)) {
+            throw invalidSecurityConfiguration("Malformed Json string.");
+        }
+        JsonNode root = rawJson(json);
+        checkInstanceMetadataService(root.path("InstanceMetadataServiceConfiguration"));
+        JsonNode s3 = root.path("EncryptionConfiguration").path("AtRestEncryptionConfiguration")
+                .path("S3EncryptionConfiguration");
+        if (s3.isObject()) {
+            checkS3Encryption(s3);
+            for (JsonNode override : s3.path("Overrides")) {
+                checkS3Encryption(override);
+            }
+        }
+    }
+
+    // An S3 encryption's EncryptionMode and the settings it needs, as EMR refuses them (the suite).
+    private static void checkS3Encryption(JsonNode encryption) {
+        JsonNode mode = encryption.path("EncryptionMode");
+        if (mode.isMissingNode()) {
+            return;
+        }
+        if (!mode.isString() || !S3_ENCRYPTION_MODES.contains(mode.stringValue())) {
+            throw invalidSecurityConfiguration("instance value (" + instanceValue(mode) + ") is not allowed; "
+                    + "allowed values: " + S3_ENCRYPTION_MODES + ".");
+        }
+        String name = mode.stringValue();
+        if (("SSE-KMS".equals(name) || "CSE-KMS".equals(name)) && absent(encryption.path("AwsKmsKey"))) {
+            throw invalidSecurityConfiguration("AwsKmsKey are required for 'SSE-KMS' or 'CSE-KMS' EncryptionMode.");
+        }
+        if ("CSE-Custom".equals(name) && (absent(encryption.path("S3Object"))
+                || absent(encryption.path("EncryptionKeyProviderClass")))) {
+            throw invalidSecurityConfiguration(
+                    "S3Object and EncryptionKeyProviderClass are required for 'CSE-Custom' EncryptionMode.");
+        }
+    }
+
+    private static boolean absent(JsonNode node) {
+        return node.isMissingNode() || node.isNull();
+    }
+
+    // A refused value as EMR's refusals name it: a string's text, any other the JSON it is.
+    private static String instanceValue(JsonNode value) {
+        return value.isString() ? value.stringValue() : value.toString();
+    }
+
+    private static AwsException invalidSecurityConfiguration(String detail) {
+        return new AwsException("InvalidRequestException", "Invalid security configuration; " + detail, 400,
+                Map.of("ErrorCode", INVALID_SECURITY_CONFIGURATION));
     }
 
     /**
      * A security configuration's InstanceMetadataServiceConfiguration as the Management Guide's "Create a security
      * configuration" bounds it: MinimumInstanceMetadataServiceVersion "Specify 1 or 2", HttpPutResponseHopLimit
-     * "Specify an integer from 1 to 64", each an integer, as the guide's {@code integer} has them. No source gives
-     * AWS's refusal of others, so the wording is Floci's.
+     * "Specify an integer from 1 to 64", each an integer, as the guide's {@code integer} has them.
      */
     private static void checkInstanceMetadataService(JsonNode imds) {
         if (imds.isMissingNode() || imds.isNull()) {
             return;
         }
-        JsonNode version = imds.path("MinimumInstanceMetadataServiceVersion");
-        if (!version.isMissingNode()) {
-            Integer minimum = integerOf(version);
-            if (minimum == null || minimum < 1 || minimum > 2) {
-                throw new AwsException("InvalidRequestException",
-                        "MinimumInstanceMetadataServiceVersion must be 1 or 2.", 400);
-            }
+        checkBounded(imds.path("MinimumInstanceMetadataServiceVersion"), 1, 2);
+        checkBounded(imds.path("HttpPutResponseHopLimit"), 1, 64);
+    }
+
+    // A setting that is an integer from minimum to maximum: one past the maximum is refused as EMR refuses a hop limit
+    // of 65, "instance value (65) is not allowed; maximum allowed value is: 64." (the suite); one below the minimum
+    // in the same words for it, and one that is no integer naming what it needs, Floci's readings.
+    private static void checkBounded(JsonNode value, int minimum, int maximum) {
+        if (value.isMissingNode()) {
+            return;
         }
-        JsonNode hopLimit = imds.path("HttpPutResponseHopLimit");
-        if (!hopLimit.isMissingNode()) {
-            Integer hops = integerOf(hopLimit);
-            if (hops == null || hops < 1 || hops > 64) {
-                throw new AwsException("InvalidRequestException",
-                        "HttpPutResponseHopLimit must be an integer from 1 to 64.", 400);
-            }
+        String refused = "instance value (" + instanceValue(value) + ") is not allowed; ";
+        if (!value.isIntegralNumber()) {
+            throw invalidSecurityConfiguration(refused + "an integer is required.");
+        }
+        BigDecimal number = JsonNodes.decimalValue(value);
+        if (number.compareTo(BigDecimal.valueOf(maximum)) > 0) {
+            throw invalidSecurityConfiguration(refused + "maximum allowed value is: " + maximum + ".");
+        }
+        if (number.compareTo(BigDecimal.valueOf(minimum)) < 0) {
+            throw invalidSecurityConfiguration(refused + "minimum allowed value is: " + minimum + ".");
         }
     }
 
@@ -3089,6 +3440,32 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     }
 
     // The JSON of the named security configuration of the Region; empty for none, one deleted, or one without any.
+    /**
+     * A cluster's KerberosAttributes against the Kerberos settings of its security configuration, as the Management
+     * Guide has EMR refuse them: "A security configuration with Kerberos settings can only be used by a cluster that
+     * is created with Kerberos attributes or an error occurs" ("Create a security configuration"), and "if you specify
+     * a principal password for a cross-realm trust when you create a cluster using the CLI, and the specified security
+     * configuration is not configured with cross-realm trust parameters, an error occurs" ("Use Kerberos
+     * authentication"). No source gives AWS's answer, so the code is RunJobFlow's own for its input and the wording
+     * Floci's. A cluster that names no security configuration has none with cross-realm trust parameters, and a
+     * CrossRealmTrustConfiguration is configured with them where it names the other realm, its Realm, Floci's
+     * readings.
+     */
+    private static void checkKerberos(JsonNode securityConfiguration, EmrCluster cluster) {
+        JsonNode kerberos = securityConfiguration.path("AuthenticationConfiguration").path("KerberosConfiguration");
+        if (kerberos.isObject() && cluster.getKerberosRealm() == null) {
+            throw new AwsException("ValidationException", "A security configuration with Kerberos settings can only "
+                    + "be used by a cluster created with KerberosAttributes.", 400);
+        }
+        JsonNode trustedRealm = kerberos.path("ClusterDedicatedKdcConfiguration").path("CrossRealmTrustConfiguration")
+                .path("Realm");
+        if (Boolean.TRUE.equals(cluster.getKerberosCrossRealmTrust())
+                && (!trustedRealm.isString() || trustedRealm.stringValue().isBlank())) {
+            throw new AwsException("ValidationException", "A CrossRealmTrustPrincipalPassword can only be used with "
+                    + "a security configuration that has a CrossRealmTrustConfiguration.", 400);
+        }
+    }
+
     private Optional<JsonNode> securityConfigurationJson(String region, String securityConfiguration) {
         if (securityConfiguration == null) {
             return Optional.empty();
@@ -3159,17 +3536,25 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     }
 
     public SecurityConfiguration describeSecurityConfiguration(String name, String region) {
-        return secConfigStore.get(securityConfigurationKey(region, name)).orElseThrow(() -> new AwsException(
-                "InvalidRequestException", "Security configuration does not exist: " + name, 400));
+        return secConfigStore.get(securityConfigurationKey(region, name))
+                .orElseThrow(() -> noSecurityConfiguration(name));
     }
 
     public void deleteSecurityConfiguration(String name, String region) {
         String key = securityConfigurationKey(region, name);
-        if (secConfigStore.get(key).isEmpty()) {
-            throw new AwsException("InvalidRequestException",
-                    "Security configuration does not exist: " + name, 400);
+        synchronized (securityConfigurationLock) {
+            if (secConfigStore.get(key).isEmpty()) {
+                throw noSecurityConfiguration(name);
+            }
+            secConfigStore.delete(key);
         }
-        secConfigStore.delete(key);
+    }
+
+    // EMR's answer for a name no security configuration has (the suite).
+    private static AwsException noSecurityConfiguration(String name) {
+        return new AwsException("InvalidRequestException",
+                "Security configuration with name \"" + name + "\" does not exist.", 400,
+                Map.of("ErrorCode", "ResourceNotFound"));
     }
 
     private static String securityConfigurationKey(String region, String name) {
@@ -3329,6 +3714,20 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     public List<SecurityConfiguration> listSecurityConfigurations(String region) {
         String prefix = region + KEY_SEPARATOR;
         return new ArrayList<>(secConfigStore.scan(k -> k.startsWith(prefix)));
+    }
+
+    /**
+     * The security configurations of {@code region} ListSecurityConfigurations gives after {@code marker}, 50 at a
+     * time by name, as a page "holds 50 configurations and takes no page size"; a Marker no call gave, or one given
+     * for another account's or Region's list, is refused as EMR refuses it, "Marker '<marker>' is not valid." with the
+     * ErrorCode MalformedMarker (AWS's evaluation suite).
+     */
+    public PaginatedResult<SecurityConfiguration> listSecurityConfigurations(String region, String marker) {
+        String scope = regionResolver.getAccountId() + KEY_SEPARATOR + region + KEY_SEPARATOR;
+        return Pagination.paginate(listSecurityConfigurations(region), SecurityConfiguration::getName,
+                SECURITY_CONFIGURATIONS_PAGE, marker, securityConfigurationMarkers, scope,
+                token -> new AwsException("InvalidRequestException", "Marker '" + token + "' is not valid.", 400,
+                        Map.of("ErrorCode", "MalformedMarker")));
     }
 
     // ──────────────────────────── Tags ────────────────────────────
@@ -4456,6 +4855,14 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
                 // Failing closed, as for a query engine: none of it starts, and the rest of the cluster carries on.
                 LOG.warnv("The HBase of EMR cluster {0} does not run: {1}", known, hbaseRefusal);
             }
+            Map<String, String> hdfsSettings = securityHdfsSite(cluster, primaryConfigurations(cluster));
+            if (!runsYarn(cluster) && !EmrSparkSteps.trinoAlone(cluster.getReleaseLabel(), cluster.getApplications(),
+                    SNAPSHOT_MAPPER) && !hdfsSettings.isEmpty()) {
+                // Its nodes take them with its YARN (ClusterStorage.Yarn#hdfsSite), as its HDFS's other settings, and
+                // its certificates too (ClusterStorage.Yarn#tls).
+                LOG.warnv("The HDFS of EMR cluster {0} does not take the settings its security configuration gave it,"
+                        + " {1}: the cluster runs no YARN", known, hdfsSettings.keySet());
+            }
         }
         String image = cluster.getBootstrapImage() != null ? cluster.getBootstrapImage() : imageTemplate;
         Supplier<String> releaseImage = cluster.getBootstrapImage() == null ? releaseImage(cluster) : null;
@@ -5112,13 +5519,77 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
             return null;
         }
         boolean s3 = EmrHbase.onS3(EmrSparkSteps.hbaseProperties(configurations, SNAPSHOT_MAPPER));
-        return new ClusterStorage.Hbase(EmrSparkSteps.hbaseSite(configurations, SNAPSHOT_MAPPER),
+        Map<String, String> site = EmrSparkSteps.hbaseSite(configurations, SNAPSHOT_MAPPER);
+        return new ClusterStorage.Hbase(s3 ? withS3Encryption(cluster, configurations, site) : site,
                 EmrSparkSteps.hbaseLog4j2(configurations, SNAPSHOT_MAPPER),
                 EmrSparkSteps.hbaseEnvironment(configurations, SNAPSHOT_MAPPER),
                 EmrSparkSteps.zookeeperConfig(configurations, SNAPSHOT_MAPPER), s3,
                 s3 ? instanceProfileRole(cluster, regionResolver.getAccountId()) : null,
                 withPhoenix(cluster) ? new ClusterStorage.Phoenix(EmrSparkSteps.phoenixSite(configurations,
                         SNAPSHOT_MAPPER), EmrSparkSteps.phoenixLog4j2(configurations, SNAPSHOT_MAPPER)) : null);
+    }
+
+    // The hbase-site of a cluster's HBase on S3 with, before it, the S3A settings its security configuration gave it
+    // (encryptionConfigurations), as these classifications' core-site has them, the cluster's own in their place
+    // where they name them: HBase's daemons write S3 with their hbase-site, where Floci's S3A settings are
+    // (EmrHbase#site), as EMR's write it through EMRFS, whose writes the security configuration encrypts.
+    private static Map<String, String> withS3Encryption(EmrCluster cluster, String configurations,
+                                                        Map<String, String> hbaseSite) {
+        Map<String, String> site = securitySettings(
+                EmrSparkSteps.coreSite(cluster.getSecurityConfigurations(), SNAPSHOT_MAPPER),
+                EmrSparkSteps.coreSite(configurations, SNAPSHOT_MAPPER));
+        if (site.isEmpty()) {
+            return hbaseSite;
+        }
+        site.putAll(hbaseSite);
+        return site;
+    }
+
+    // The hdfs-site settings the HDFS daemons of a cluster's node take from its security configuration
+    // (encryptionConfigurations), as configurations, the node's (primaryConfigurations, groupConfigurations,
+    // fleetConfigurations), have them, their own in their place where they name them; its own hdfs-site does not reach
+    // them otherwise.
+    private static Map<String, String> securityHdfsSite(EmrCluster cluster, String configurations) {
+        return securitySettings(EmrSparkSteps.hdfsSite(cluster.getSecurityConfigurations(), SNAPSHOT_MAPPER),
+                EmrSparkSteps.hdfsSite(configurations, SNAPSHOT_MAPPER));
+    }
+
+    // The same for the mapred-site settings its NodeManagers and JobHistory server take (SHUFFLE_SSL,
+    // JOB_HISTORY_HTTP_POLICY), which reach its steps with the rest of its mapred-site.
+    private static Map<String, String> securityMapredSite(EmrCluster cluster, String configurations) {
+        return securitySettings(EmrSparkSteps.mapredSite(cluster.getSecurityConfigurations(), SNAPSHOT_MAPPER),
+                EmrSparkSteps.mapredSite(configurations, SNAPSHOT_MAPPER));
+    }
+
+    // The same for the yarn-site settings its YARN daemons take (YARN_HTTP_POLICY), which its steps' jobs get too
+    // (SparkJobRunner.Storage#yarnSite).
+    static Map<String, String> securityYarnSite(EmrCluster cluster, String configurations) {
+        return securitySettings(EmrSparkSteps.yarnSite(cluster.getSecurityConfigurations(), SNAPSHOT_MAPPER),
+                EmrSparkSteps.yarnSite(configurations, SNAPSHOT_MAPPER));
+    }
+
+    // The certificates a cluster's node holds, its security configuration's PEM ones as it was created, with the
+    // hadoop-ssl-server and hadoop-ssl-client properties of configurations, the node's (primaryConfigurations,
+    // groupConfigurations, fleetConfigurations); null where it has none.
+    private static ClusterStorage.Tls tlsOf(EmrCluster cluster, String configurations) {
+        if (cluster.getTlsCertificates() == null) {
+            return null;
+        }
+        return new ClusterStorage.Tls(cluster.getTlsCertificates(),
+                EmrSparkSteps.hadoopSslServer(configurations, SNAPSHOT_MAPPER),
+                EmrSparkSteps.hadoopSslClient(configurations, SNAPSHOT_MAPPER));
+    }
+
+    // The settings a security configuration gave a cluster in one classification, security, valued as the cluster's
+    // configurations, merged over them, have them in the same one, merged.
+    private static Map<String, String> securitySettings(Map<String, String> security, Map<String, String> merged) {
+        Map<String, String> site = new LinkedHashMap<>();
+        for (String name : security.keySet()) {
+            if (merged.containsKey(name)) {
+                site.put(name, merged.get(name));
+            }
+        }
+        return site;
     }
 
     // The variables a step on a cluster with Floci's HBase runs with, as EMR's run on its primary node, where HBase's
@@ -5198,26 +5669,49 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     // where the cluster's image has Tez, which one with Hive, Floci's Trino or Floci's Pig has (releaseImage). The
     // daemons of one with Floci's Oozie let its server act for the users whose workflows it runs (EmrOozie.PROXY_USER),
     // those of one whose Hue runs let Hue act for the users signed in to it (EmrHue.PROXY_USER), and those of one that
-    // runs HiveServer2 let it act for the users its clients connect as (EmrHiveServer2.PROXY_USER).
+    // runs HiveServer2 let it act for the users its clients connect as (EmrHiveServer2.PROXY_USER). From emr-6.11.0
+    // the NodeManagers of one with Hive serve Tez's own shuffle too, which its Hive's Tez shuffles through
+    // (EmrClusterStorage.TEZ_SHUFFLE_SERVICE). From emr-7.3.0 the Tez UI of one with certificates serves HTTPS with
+    // them: "Tez UI that's hosted on the Tomcat server is also HTTPS-enabled when in-transit encryption is enable in
+    // the EMR cluster", "Tez UI | ... | 8080 | TLS | emr-7.3.0+" (Management Guide, "Understanding in-transit
+    // encryption"); no classification configures that Tomcat, so a cluster has no setting that turns it off.
     private ClusterStorage.Yarn yarnOf(EmrCluster cluster) {
         List<ClusterStorage.Node> nodes = workerNodes(cluster);
         boolean timeline = EmrSparkSteps.names(cluster.getApplications(), SNAPSHOT_MAPPER, "Hadoop")
                 && !(cluster.getReleaseLabel() != null
                         && EmrServerlessSparkRunner.sparkRuntime(cluster.getReleaseLabel()));
         boolean tezImage = withHiveImage(cluster) || withPig(cluster);
+        boolean tezUi = timeline && tezImage && EmrSparkSteps.names(cluster.getApplications(), SNAPSHOT_MAPPER, "Tez");
         long coreNodes = nodes.stream().filter(ClusterStorage.Node::core).count();
         return nodeManager.withHadoopFolder(EmrReleaseImages.hadoopFolder(cluster.getReleaseLabel()))
                 .onNodes(nodes, (int) Math.max(1, Math.min(replication(cluster), coreNodes)),
                         EmrSparkSteps.nodeLogFolder(cluster))
                 .withPrimaryWorking(primaryWorks(cluster, coreNodes))
                 .withSparkHistory(EmrSparkSteps.hasSpark(cluster.getApplications(), SNAPSHOT_MAPPER))
-                .withHistories(timeline, timeline && tezImage
-                        && EmrSparkSteps.names(cluster.getApplications(), SNAPSHOT_MAPPER, "Tez"))
+                .withHistories(timeline, tezUi)
+                .withTezShuffle(EmrSparkSteps.installsHive(cluster.getReleaseLabel(), cluster.getApplications(),
+                        SNAPSHOT_MAPPER) && releaseAtLeast(cluster.getReleaseLabel(), 6, 11, 0))
                 .withHbase(hbaseOf(cluster))
                 .withFlinkHistory(withFlink(cluster) ? flinkHistoryOf(cluster) : null)
                 .withSidecars(sidecarsOf(cluster))
                 .withCoreSite(proxyUsers(cluster))
-                .withServerPorts(serverPorts(cluster));
+                .withHdfsSite(securityHdfsSite(cluster, primaryConfigurations(cluster)))
+                .withMapredSite(securityMapredSite(cluster, primaryConfigurations(cluster)))
+                .withYarnSite(securityYarnSite(cluster, primaryConfigurations(cluster)))
+                .withTls(tlsOf(cluster, primaryConfigurations(cluster)))
+                .withServerPorts(serverPorts(cluster))
+                .withSparkHistoryHttps(sparkHistoryHttps(cluster))
+                .withTezUiHttps(tezUi && cluster.getTlsCertificates() != null
+                        && releaseAtLeast(cluster.getReleaseLabel(), 7, 3, 0));
+    }
+
+    // Whether a cluster runs a Spark History Server that serves HTTPS: it has Spark and certificates, and its primary
+    // node's spark-defaults, its security configuration's under its own, turn it on (SPARK_HISTORY_SSL), as Spark reads
+    // the setting.
+    static boolean sparkHistoryHttps(EmrCluster cluster) {
+        return EmrSparkSteps.hasSpark(cluster.getApplications(), SNAPSHOT_MAPPER)
+                && cluster.getTlsCertificates() != null && Boolean.parseBoolean(EmrSparkSteps.sparkDefaults(
+                        primaryConfigurations(cluster), SNAPSHOT_MAPPER).get(SPARK_HISTORY_SSL));
     }
 
     // The ports of the servers a cluster runs on its primary node, Livy's, Zeppelin's, Oozie's and HiveServer2's,
@@ -5488,7 +5982,8 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
             String id = group + "-" + ordinal;
             nodes.add(new ClusterStorage.Node(id,
                     AwsRegions.ec2PrivateIpDnsName(privateIpAddress(group, ordinal), cluster.getRegion()), core,
-                    cluster.getNodeBootstrapImages().get(id), settings.hbase(), settings.engine()));
+                    cluster.getNodeBootstrapImages().get(id), settings.hbase(), settings.engine(),
+                    settings.hdfsSite(), settings.mapredSite(), settings.yarnSite(), settings.tls()));
         }
     }
 
@@ -5505,8 +6000,16 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
         ClusterStorage.Hbase hbase = core && primaryHbase != null
                 ? regionServerHbase(hbaseOf(cluster, configurations), primaryHbase) : null;
         ClusterStorage.QueryEngine engine = queryEngineWith(cluster, configurations, null);
+        Map<String, String> hdfsSite = securityHdfsSite(cluster, configurations);
+        Map<String, String> mapredSite = securityMapredSite(cluster, configurations);
+        Map<String, String> yarnSite = securityYarnSite(cluster, configurations);
+        ClusterStorage.Tls tls = tlsOf(cluster, configurations);
         return new NodeSettings(hbase == null || hbase.equals(primaryHbase) ? null : hbase,
-                engine == null || engine.equals(queryEngineWith(cluster, primary, null)) ? null : engine);
+                engine == null || engine.equals(queryEngineWith(cluster, primary, null)) ? null : engine,
+                hdfsSite.equals(securityHdfsSite(cluster, primary)) ? null : hdfsSite,
+                mapredSite.equals(securityMapredSite(cluster, primary)) ? null : mapredSite,
+                yarnSite.equals(securityYarnSite(cluster, primary)) ? null : yarnSite,
+                Objects.equals(tls, tlsOf(cluster, primary)) ? null : tls);
     }
 
     // What a core node's region server runs with where its group's classifications give it own: those, but where
@@ -5527,11 +6030,14 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     }
 
     // What a core or task node runs that differs from what the primary node runs (ClusterStorage.Node): the HBase its
-    // region server runs with, and its query engine worker's, each null where it is the primary node's.
-    private record NodeSettings(ClusterStorage.Hbase hbase, ClusterStorage.QueryEngine engine) {
+    // region server runs with, its query engine worker's, its daemons' hdfs-site, mapred-site and yarn-site settings,
+    // and its certificates' ssl-server.xml and ssl-client.xml properties, each null where it is the primary node's.
+    private record NodeSettings(ClusterStorage.Hbase hbase, ClusterStorage.QueryEngine engine,
+                                Map<String, String> hdfsSite, Map<String, String> mapredSite,
+                                Map<String, String> yarnSite, ClusterStorage.Tls tls) {
 
         // A node that runs as the primary node does.
-        static final NodeSettings AS_PRIMARY = new NodeSettings(null, null);
+        static final NodeSettings AS_PRIMARY = new NodeSettings(null, null, null, null, null, null);
     }
 
     // The core nodes a cluster keeps, however few it asks for: as many as HDFS keeps copies, or as it was provisioned

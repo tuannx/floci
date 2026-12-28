@@ -171,6 +171,10 @@ The attributes follow the [CloudFormation resource schema](https://docs.aws.amaz
 | `ModifyScheduledAction` | Change the role, schedule, target, window, description or `Enable` of an action; a new schedule, or enabling a disabled action, restarts the count from now |
 | `DeleteScheduledAction` | Remove an action |
 | `DescribeScheduledActions` | List actions filtered by `ScheduledActionName`, `TargetActionType`, `Active`, `StartTime`, `EndTime` and the `cluster-identifier` and `iam-role` filters, paged with `MaxRecords` (20 to 100) and `Marker`, with `State` and `NextInvocations` |
+| `CreateUsageLimit` | Create a usage limit on a cluster for a `FeatureType` (`spectrum`, `concurrency-scaling`, `cross-region-datasharing`, `extra-compute-for-automatic-optimization`) with its `LimitType`, a positive `Amount`, a `Period` (`daily`, `weekly`, `monthly`; default `monthly`), a `BreachAction` (`log`, `emit-metric`, `disable`; default `log`) and tags. A limit type that does not belong to the feature is `InvalidUsageLimit`, and a second identical limit is `UsageLimitAlreadyExists` |
+| `ModifyUsageLimit` | Change the `Amount`, the `BreachAction` or both of a limit; the feature type, limit type and period stay as created. A change that would make it identical to another limit of the cluster is `InvalidUsageLimit` |
+| `DeleteUsageLimit` | Remove a limit; `UsageLimitNotFound` when there is none |
+| `DescribeUsageLimits` | List the limits of the Region filtered by `UsageLimitId`, `ClusterIdentifier`, `FeatureType`, `TagKeys` and `TagValues`, paged with `MaxRecords` (20 to 100) and `Marker` |
 | `CreateSnapshotSchedule` | Create a UTC rate or cron schedule that takes automated snapshots on associated clusters, with optional tags; with `DryRun=true`, answers with the schedule it would create after the same checks, and creates nothing |
 | `ModifySnapshotSchedule` | Replace a schedule's definitions |
 | `DescribeSnapshotSchedules` | List schedules filtered by `ScheduleIdentifier`, `ClusterIdentifier`, `TagKeys` and `TagValues`, paged with `MaxRecords` and `Marker`, with their associated clusters |
@@ -309,6 +313,20 @@ UNLOAD ('SELECT * FROM people') TO 's3://my-data/export/' IAM_ROLE default CSV;
 
 See AWS's [default IAM role guide](https://docs.aws.amazon.com/redshift/latest/mgmt/default-iam-role.html)
 and [COPY authorization parameters](https://docs.aws.amazon.com/redshift/latest/dg/copy-parameters-authorization.html).
+
+### Trust policies of the roles Redshift assumes
+
+`COPY`, `UNLOAD`, Spectrum, streaming views, federated schemas and Lambda UDFs assume a role as the database user running
+the statement. The role's trust policy is read with what the Management Guide says Redshift sends:
+
+- `sts:ExternalId` is the ARN of the database user, `arn:aws:redshift:<region>:<account>:dbuser:<cluster>/<user>`, or
+  `...:dbuser:serverless-<account>-<workgroup-id>/<user>` for a serverless workgroup.
+- `aws:SourceArn` is the cluster or workgroup, and `aws:SourceAccount` its account.
+- The principal is `redshift.amazonaws.com`, or `redshift.<region>.amazonaws.com` for clusters of that Region alone. A
+  serverless workgroup is also trusted as `redshift-serverless.amazonaws.com`.
+
+In a role chain this is the first role; each of the others trusts the role before it. Floci takes the
+user the connection signed in as, which `SET SESSION AUTHORIZATION` does not change.
 
 ### COPY JOB
 
@@ -450,6 +468,34 @@ Redshift:
 
 See AWS's [date and time functions](https://docs.aws.amazon.com/redshift/latest/dg/Date_functions_header.html).
 
+## String, hash, and JSON text functions
+
+A cluster's database defines the Amazon Redshift string, hash, and JSON text functions that PostgreSQL 15 does not have.
+All hash helpers are implemented in SQL and PL/pgSQL inside `floci_internal`, so no PostgreSQL extensions are required.
+
+| Function | Result |
+|---|---|
+| `LEN(value)` | The `INTEGER` number of characters in `value` (counts trailing spaces for `VARCHAR`, excludes trailing padding for `CHAR`), or the byte length for `VARBYTE`. |
+| `CHARINDEX(substring, string)` | The 1-based `INTEGER` position of `substring` in `string`, or `0` when absent. |
+| `STRTOL(num_string, base)` | Parses `num_string` in `base` (`2` through `36`) into a signed `BIGINT`. Supports optional leading sign and `0x`/`0X` prefix for base `16`. Returns `0` for an empty string or one starting with `\0`. |
+| `SHA2(value, bits)` | Lowercase hexadecimal digest for `VARCHAR` or `VARBYTE`. Accepts `bits` of `0` (treated as `256`), `224`, `256`, `384`, or `512`; other values return an empty string (`''`). |
+| `FUNC_SHA1(value)` | 40-character lowercase hexadecimal SHA-1 digest for `VARCHAR` or `VARBYTE`. |
+| `FNV_HASH(value [, seed])` | 64-bit FNV-1a `BIGINT` hash with optional `BIGINT` seed for chaining. Supports `CHAR`, `VARCHAR`, `VARBYTE`, `SMALLINT`, `INTEGER`, `BIGINT`, and `BOOLEAN`. Trailing spaces are not ignored, including the blank padding of `CHAR`. |
+| `CRC32(value)` | 8-character lowercase hexadecimal CRC-32C (Castagnoli) checksum for `VARCHAR` or `VARBYTE`. |
+| `IS_VALID_JSON(json_string)` | `true` when `json_string` is a valid JSON object, `false` otherwise (including arrays, scalars, and empty strings), `NULL` for `NULL`. |
+| `IS_VALID_JSON_ARRAY(json_string)` | `true` when `json_string` is a valid JSON array, `false` otherwise (including objects, scalars, and empty strings), `NULL` for `NULL`. |
+| `JSON_EXTRACT_ARRAY_ELEMENT_TEXT(json_string, pos [, null_if_invalid])` | The element at zero-based index `pos` as `TEXT`. Returns `NULL` for negative or out-of-bounds indices and JSON `null`. Invalid or non-array JSON fails with SQLSTATE `22023` unless `null_if_invalid` is `true`, in which case it returns `NULL`. |
+
+```sql
+SELECT LEN('cat   '), CHARINDEX('Red', 'Amazon Redshift'), STRTOL('0xf', 16);
+SELECT SHA2('Amazon Redshift', 256), FUNC_SHA1('Amazon Redshift'), FNV_HASH('Amazon Redshift'), CRC32('Amazon Redshift');
+SELECT IS_VALID_JSON('{"a":1}'), IS_VALID_JSON_ARRAY('[1,2]'), JSON_EXTRACT_ARRAY_ELEMENT_TEXT('["a","b","c"]', 1);
+```
+
+See AWS's [string functions](https://docs.aws.amazon.com/redshift/latest/dg/String_functions_header.html),
+[hash functions](https://docs.aws.amazon.com/redshift/latest/dg/hash-functions.html), and
+[JSON functions](https://docs.aws.amazon.com/redshift/latest/dg/json-functions.html).
+
 ## Cross-region snapshot copy
 
 `EnableSnapshotCopy` makes a background sweep (`FLOCI_SERVICES_REDSHIFT_SNAPSHOT_COPY_SWEEP_INTERVAL_SECONDS`, 60 by default) copy the cluster's snapshots to the destination Region.
@@ -465,6 +511,19 @@ See AWS's [date and time functions](https://docs.aws.amazon.com/redshift/latest/
 ## Scheduled actions
 
 A scheduled action pauses or resumes a provisioned cluster on a schedule. A background sweep runs the latest invocation that came due since it last looked, once, so a long downtime does not replay missed invocations and nothing before an action was created, rescheduled or enabled again runs. With IAM enforcement on, the action's role has to trust `scheduler.redshift.amazonaws.com` and allow `redshift:PauseCluster` or `redshift:ResumeCluster` on the cluster. A failing invocation, such as pausing a cluster that is already paused, is logged and the sweep goes on. Actions are removed with their cluster. Only `PauseCluster` and `ResumeCluster` targets are supported. A cron schedule whose invocations are less than one hour apart is refused with `InvalidSchedule`, as in AWS. Memory storage forgets actions on restart.
+
+In a CloudFormation stack, `AWS::Redshift::ScheduledAction` creates a real scheduled action. `Ref` returns its name; `Fn::GetAtt` supports `State` and `NextInvocations`, a list, both read when the stack provisions the resource. Changing `ScheduledActionName` replaces the action. Every other property updates it in place through `ModifyScheduledAction`, so a property removed from the template keeps its last value, which is what the resource handler AWS publishes does. A failed stack update puts the action back as it was, and stack deletion removes it. A `ResizeCluster` target fails the resource with `ScheduledActionTypeUnsupported`. The attributes follow the [CloudFormation resource schema](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-redshift-scheduledaction.html).
+
+## Usage limits
+
+A usage limit caps how much of a feature a provisioned cluster may use in a period: data scanned by Redshift Spectrum or cross-Region data sharing, or time spent on concurrency scaling or on extra compute for automatic optimization. Floci stores a limit and returns it as created. It does not meter those features, so a limit is never breached: no `BreachAction` runs, no CloudWatch metric is emitted and `Period` resets nothing.
+
+- **Feature and limit type.** `spectrum` and `cross-region-datasharing` take `data-scanned`; `concurrency-scaling` and `extra-compute-for-automatic-optimization` take `time`. Any other pair, or an `Amount` below 1, is `InvalidUsageLimit`. A value outside a parameter's list is `InvalidParameterValue`.
+- **Duplicates.** A cluster can hold several limits of one feature. A limit with the same feature, period, amount and breach action as an existing one of that cluster is `UsageLimitAlreadyExists`. AWS does not publish its rule, so Floci refuses only an identical limit. `ModifyUsageLimit` refuses a change into one with `InvalidUsageLimit`, the fault that operation models.
+- **Lookups.** `DescribeUsageLimits` with a `UsageLimitId` that names nothing returns an empty list, and with an unknown `ClusterIdentifier` returns `ClusterNotFound`. `ModifyUsageLimit` and `DeleteUsageLimit` return `UsageLimitNotFound`.
+- **Tags.** `CreateTags`, `DeleteTags` and `DescribeTags` take a limit's ARN, `arn:aws:redshift:<region>:<account>:usagelimit:<usage-limit-id>`, and `DescribeTags` lists limits under the resource type `usagelimit`.
+- **Lifetime.** Limits belong to the Region of their cluster and are removed with it.
+- **Not modeled.** The quota on the number of limits of a feature (`LimitExceededFault`) and the cluster state check (`InvalidClusterState`) are not applied: a paused cluster takes a limit.
 
 ## Automated snapshots
 

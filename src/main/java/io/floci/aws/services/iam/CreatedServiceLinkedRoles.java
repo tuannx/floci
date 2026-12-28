@@ -2,6 +2,7 @@ package io.floci.aws.services.iam;
 
 import io.floci.aws.core.common.IamEnforcementFilter;
 import io.floci.aws.core.common.JsonNodes;
+import io.floci.aws.core.common.SentRequest;
 import io.floci.aws.services.iam.model.IamRole;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -11,6 +12,7 @@ import tools.jackson.databind.JsonNode;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiFunction;
 
 /**
  * The service-linked roles an operation has its service create as the caller when the account has none yet, as the
@@ -41,9 +43,20 @@ public class CreatedServiceLinkedRoles {
      * has neither the role nor what the operation does made.
      */
     public Optional<String> refusal(String operation, JsonNode request) {
-        for (IamAuthorizedActions.CreatedRole created : due(operation, request)) {
-            Optional<String> refusal = iamEnforcement.createdRoleRefusal(created,
-                    iamService.serviceLinkedRoleArn(created.principal()));
+        return firstRefusal(iamService, operation, request, iamEnforcement::createdRoleRefusal);
+    }
+
+    /**
+     * The refusal {@code decision} gives the first role {@code request} has {@code operation} create that the account
+     * lacks ({@link #due}), each given with the ARN IAM holds it under once made, or nothing when it refuses none: the
+     * one walk a direct request's caller ({@link #refusal}) and a role or caller a service sends the request as
+     * ({@link RoleResourceAccessAuthorizer#requestRefusal}) are decided by.
+     */
+    public static Optional<String> firstRefusal(IamService iamService, String operation, JsonNode request,
+                                                BiFunction<IamAuthorizedActions.CreatedRole, String,
+                                                        Optional<String>> decision) {
+        for (IamAuthorizedActions.CreatedRole created : due(iamService, operation, request)) {
+            Optional<String> refusal = decision.apply(created, iamService.serviceLinkedRoleArn(created.principal()));
             if (refusal.isPresent()) {
                 return refusal;
             }
@@ -57,16 +70,22 @@ public class CreatedServiceLinkedRoles {
      * once make one role between them, as {@link IamService#ensureServiceLinkedRole} makes it.
      */
     public void create(String operation, JsonNode request) {
-        for (IamAuthorizedActions.CreatedRole created : due(operation, request)) {
+        for (IamAuthorizedActions.CreatedRole created : due(iamService, operation, request)) {
             IamRole role = iamService.ensureServiceLinkedRole(created.principal(), null, null);
             LOG.infov("{0} created the service-linked role {1}", operation, role.getArn());
         }
     }
 
-    /** The roles {@code request} has {@code operation} create, by the values it holds, that the account lacks. */
-    private List<IamAuthorizedActions.CreatedRole> due(String operation, JsonNode request) {
+    /**
+     * The roles {@code request} has {@code operation} create, by the values it holds and the member it gives one
+     * ({@link IamAuthorizedActions.CreatedRole#member}), that the account lacks, as
+     * {@code iamService} holds its roles: the ones a caller of the operation, or a role a service makes it as, needs
+     * {@code iam:CreateServiceLinkedRole} for.
+     */
+    public static List<IamAuthorizedActions.CreatedRole> due(IamService iamService, String operation,
+                                                             JsonNode request) {
         return IamAuthorizedActions.createdRoles(operation).stream()
-                .filter(created -> holds(request, created.when()))
+                .filter(created -> holds(request, created.when()) && gives(request, created.member()))
                 .filter(created -> iamService.serviceLinkedRole(created.principal()).isEmpty())
                 .toList();
     }
@@ -74,5 +93,11 @@ public class CreatedServiceLinkedRoles {
     private static boolean holds(JsonNode request, Map<String, String> when) {
         return when.entrySet().stream().allMatch(member -> request != null
                 && member.getValue().equals(JsonNodes.asText(request.path(member.getKey()), null)));
+    }
+
+    /** Whether {@code request} gives {@code member} a value that is not blank, as a companion reads it; any if null. */
+    private static boolean gives(JsonNode request, String member) {
+        return member == null || request != null && SentRequest.json(request).values(member).stream()
+                .anyMatch(value -> value != null && !value.isBlank());
     }
 }

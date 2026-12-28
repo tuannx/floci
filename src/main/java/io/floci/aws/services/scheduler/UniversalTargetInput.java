@@ -4,6 +4,7 @@ import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsSdkActions;
 import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.services.scheduler.model.Target;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.JsonNode;
@@ -22,7 +23,9 @@ final class UniversalTargetInput {
     private UniversalTargetInput() {
     }
 
-    static void requireValid(String targetArn, String input) {
+    static void requireValid(Target scheduleTarget) {
+        String targetArn = scheduleTarget.getArn();
+        String input = scheduleTarget.getInput();
         AwsArnUtils.Arn target = AwsArnUtils.parse(targetArn);
         String[] parts = target.resource().split(":", -1);
         if (!target.region().isEmpty() || !target.accountId().isEmpty() || parts.length != 3
@@ -34,6 +37,7 @@ final class UniversalTargetInput {
         if (service.isEmpty()) {
             throw TargetErrors.wrongArnFormat(targetArn);
         }
+        TemplatedTargetParameters.requireNone(scheduleTarget);
         if (input == null) {
             throw invalidRequest("You must provide an input to set this target for your schedule.");
         }
@@ -49,7 +53,7 @@ final class UniversalTargetInput {
         }
         Optional<String> refused = AwsSdkActions.refusedByScheduler(service, action);
         if (refused.isPresent()) {
-            throw invalidRequest(refused.get() + " API is not supported.");
+            throw invalidRequest(refused.get() + " is not supported.");
         }
         if ("lambda".equals(service) && "invoke".equals(action)
                 && !"Event".equals(request.path("InvocationType").stringValue(null))) {

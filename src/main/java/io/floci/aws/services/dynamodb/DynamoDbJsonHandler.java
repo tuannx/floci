@@ -38,17 +38,36 @@ public class DynamoDbJsonHandler {
     private final DynamoDbOperations operations;
     private final RegionResolver regionResolver;
     private final CreatedServiceLinkedRoles createdRoles;
+    private final DynamoDbCallerAccess callerAccess;
 
     @Inject
     public DynamoDbJsonHandler(DynamoDbOperations operations, RegionResolver regionResolver,
-                               CreatedServiceLinkedRoles createdRoles) {
+                               CreatedServiceLinkedRoles createdRoles, DynamoDbCallerAccess callerAccess) {
         this.operations = operations;
         this.regionResolver = regionResolver;
         this.createdRoles = createdRoles;
+        this.callerAccess = callerAccess;
     }
 
+    /**
+     * {@link #handle} for a request a service makes as a role it acts as, an API Gateway integration's, an AppSync data
+     * source's or a Step Functions task's: that service decided beforehand what the role needs for it, the
+     * service-linked roles the operation has DynamoDB create among them ({@code RoleResourceAccessAuthorizer}), and
+     * DynamoDB creates them once the operation succeeds, where the account has none yet
+     * ({@link CreatedServiceLinkedRoles#create}).
+     */
     public Response handle(String action, JsonNode input, String region) throws Exception {
         return handle(action, input, region, false);
+    }
+
+    /**
+     * As {@link #handle(String, JsonNode, String)}, for an operation another service calls as the role
+     * {@code roleArn} it acts as, which is the caller the operation reads and writes Amazon S3 as while it runs
+     * ({@link DynamoDbCallerAccess#asRole}): an import's source, an export's destination.
+     */
+    public Response handleAsRole(String action, JsonNode input, String region, String roleArn) throws Exception {
+        return callerAccess.asRole(roleArn, region != null ? region : regionResolver.getDefaultRegion(),
+                () -> handle(action, input, region, false));
     }
 
     /**
@@ -57,7 +76,7 @@ public class DynamoDbJsonHandler {
      * ({@link CreatedServiceLinkedRoles}), decided as the caller before the operation runs, refused with
      * {@code AccessDeniedException} where the caller may not have it made, and made once the operation succeeds. API
      * Gateway integrations, AppSync and Step Functions call {@link #handle} as the role they act as, which is not the
-     * caller of the request they serve.
+     * caller of the request they serve, and decide the role themselves.
      */
     public Response handleCallerRequest(String action, JsonNode input, String region) throws Exception {
         return handle(action, input, region, true);
@@ -80,17 +99,25 @@ public class DynamoDbJsonHandler {
                 DynamoDbTableNames.requireCallerAccount(table, scope.accountId());
             }
         }
-        String operation = NAMESPACE + ":" + action;
+        String operation = operation(action);
         if (callers) {
             createdRoles.refusal(operation, request).ifPresent(refusal -> {
                 throw new AwsException("AccessDeniedException", refusal, 400);
             });
         }
         Reply reply = operations.execute(new Call(scope, Api.DYNAMODB, action, request));
-        if (callers && reply.status() / 100 == 2) {
+        if (reply.status() / 100 == 2) {
             createdRoles.create(operation, request);
         }
         return toResponse(reply);
+    }
+
+    /**
+     * The operation a request for {@code action} is, as {@code <namespace>:<Operation>}, by which the generated IAM
+     * tables read it: the name {@link #handle} gives its own request, for a service sending one through it.
+     */
+    public static String operation(String action) {
+        return NAMESPACE + ":" + action;
     }
 
     public Response handleLegacy(String action, JsonNode request, String region) throws Exception {

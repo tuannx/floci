@@ -34,7 +34,10 @@ import org.jboss.logging.Logger;
 
 import java.math.BigInteger;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -63,18 +66,27 @@ public class CloudWatchMetricsQueryHandler {
     private final CloudWatchMetricStreamsService metricStreamsService;
     private final OTelEnrichmentService otelEnrichment;
     private final ResourceMetricsConfigurationService resourceMetrics;
+    private final InsightRuleReportService insightRuleReports;
+    private final CloudWatchDetectorsAndRulesHandler detectorsAndRules;
+    private final InsightRuleService insightRules;
 
     @Inject
     public CloudWatchMetricsQueryHandler(CloudWatchMetricsService metricsService,
                                          CloudWatchDashboardsService dashboardsService,
                                          CloudWatchMetricStreamsService metricStreamsService,
                                          OTelEnrichmentService otelEnrichment,
-                                         ResourceMetricsConfigurationService resourceMetrics) {
+                                         ResourceMetricsConfigurationService resourceMetrics,
+                                         InsightRuleReportService insightRuleReports,
+                                         CloudWatchDetectorsAndRulesHandler detectorsAndRules,
+                                         InsightRuleService insightRules) {
         this.metricsService = metricsService;
         this.dashboardsService = dashboardsService;
         this.metricStreamsService = metricStreamsService;
         this.otelEnrichment = otelEnrichment;
         this.resourceMetrics = resourceMetrics;
+        this.insightRuleReports = insightRuleReports;
+        this.detectorsAndRules = detectorsAndRules;
+        this.insightRules = insightRules;
     }
 
     public Response handle(String action, MultivaluedMap<String, String> params, String region) {
@@ -84,6 +96,7 @@ public class CloudWatchMetricsQueryHandler {
             case "ListMetrics" -> handleListMetrics(params, region);
             case "GetMetricStatistics" -> handleGetMetricStatistics(params, region);
             case "GetMetricData" -> handleGetMetricData(params, region);
+            case "GetInsightRuleReport" -> handleGetInsightRuleReport(params, region);
             case "PutMetricAlarm" -> handlePutMetricAlarm(params, region);
             case "PutCompositeAlarm" -> handlePutCompositeAlarm(params, region);
             case "DescribeAlarms" -> handleDescribeAlarms(params, region);
@@ -118,8 +131,9 @@ public class CloudWatchMetricsQueryHandler {
             case "UpdateResourceMetricsConfiguration" -> resourceMetricsConfigurationResponse(action,
                     resourceMetrics.update(region, params.getFirst("ResourceArn"), metricSelections(params)));
             case "DeleteResourceMetricsConfiguration" -> handleDeleteResourceMetricsConfiguration(params, region);
-            default -> AwsQueryResponse.error("UnsupportedOperation",
-                    "Operation " + action + " is not supported by CloudWatch Query.", AwsNamespaces.CW, 400);
+            default -> detectorsAndRules.handleQuery(normalizedAction, params, region)
+                    .orElseGet(() -> AwsQueryResponse.error("UnsupportedOperation",
+                            "Operation " + action + " is not supported by CloudWatch Query.", AwsNamespaces.CW, 400));
         };
     }
 
@@ -523,6 +537,8 @@ public class CloudWatchMetricsQueryHandler {
             tags = dashboardsService.listTagsForResource(arn, region);
         } else if (CloudWatchMetricStreamsService.isMetricStreamArn(arn)) {
             tags = metricStreamsService.listTagsForResource(arn, region);
+        } else if (InsightRuleService.isInsightRuleArn(arn)) {
+            tags = insightRules.listTagsForResource(arn, region);
         } else {
             tags = metricsService.listTagsForResource(arn, region);
         }
@@ -539,6 +555,8 @@ public class CloudWatchMetricsQueryHandler {
             dashboardsService.tagResource(arn, tags, region);
         } else if (CloudWatchMetricStreamsService.isMetricStreamArn(arn)) {
             metricStreamsService.tagResource(arn, tags, region);
+        } else if (InsightRuleService.isInsightRuleArn(arn)) {
+            insightRules.tagResource(arn, tags, region);
         } else {
             metricsService.tagResource(arn, tags, region);
         }
@@ -555,6 +573,8 @@ public class CloudWatchMetricsQueryHandler {
             dashboardsService.untagResource(arn, keys, region);
         } else if (CloudWatchMetricStreamsService.isMetricStreamArn(arn)) {
             metricStreamsService.untagResource(arn, keys, region);
+        } else if (InsightRuleService.isInsightRuleArn(arn)) {
+            insightRules.untagResource(arn, keys, region);
         } else {
             metricsService.untagResource(arn, keys, region);
         }
@@ -1175,6 +1195,58 @@ public class CloudWatchMetricsQueryHandler {
             xml.end("member");
         }
         xml.end("Metrics");
+    }
+
+    private Response handleGetInsightRuleReport(MultivaluedMap<String, String> params, String region) {
+        InsightRuleReportService.Report report = insightRuleReports.report(new InsightRuleReportService.ReportRequest(
+                params.getFirst("RuleName"), reportTime(params, "StartTime"), reportTime(params, "EndTime"),
+                parseInteger(params, "Period", "Period", 1, Integer.MAX_VALUE),
+                parseInteger(params, "MaxContributorCount", "MaxContributorCount", 1, 100),
+                memberValues(params, params.keySet(), "Metrics"), params.getFirst("OrderBy")), region);
+        XmlBuilder xml = new XmlBuilder().start("KeyLabels");
+        report.keyLabels().forEach(label -> xml.elem("member", label));
+        xml.end("KeyLabels")
+                .elem("AggregationStatistic", report.aggregationStatistic())
+                .elem("AggregateValue", String.valueOf(report.aggregateValue()))
+                .elem("ApproximateUniqueCount", String.valueOf(report.uniqueCount()))
+                .start("Contributors");
+        for (InsightRuleReportService.Contributor contributor : report.contributors()) {
+            xml.start("member").start("Keys");
+            contributor.keys().forEach(key -> xml.elem("member", XmlBuilder.cleaned(key)));
+            xml.end("Keys")
+                    .elem("ApproximateAggregateValue", String.valueOf(contributor.value()))
+                    .start("Datapoints");
+            contributor.datapoints().forEach((timestamp, value) -> xml.start("member")
+                    .elem("Timestamp", timestamp.toString())
+                    .elem("ApproximateValue", String.valueOf(value)).end("member"));
+            xml.end("Datapoints").end("member");
+        }
+        xml.end("Contributors");
+        if (report.metricDatapoints() != null) {
+            xml.start("MetricDatapoints");
+            for (InsightRuleReportService.MetricDatapoint datapoint : report.metricDatapoints()) {
+                xml.start("member").elem("Timestamp", datapoint.timestamp().toString());
+                datapoint.statistics().forEach((statistic, value) -> xml.elem(statistic, String.valueOf(value)));
+                xml.end("member");
+            }
+            xml.end("MetricDatapoints");
+        }
+        return Response.ok(AwsQueryResponse.envelope("GetInsightRuleReport", AwsNamespaces.CW, xml.build())).build();
+    }
+
+    /** A time of GetInsightRuleReport, which its reference also shows without a zone: 2019-07-01T23:59:59. */
+    private Instant reportTime(MultivaluedMap<String, String> params, String name) {
+        String value = params.getFirst(name);
+        Instant time = parseInstant(value);
+        if (time != null || value == null || value.isBlank()) {
+            return time;
+        }
+        try {
+            return LocalDateTime.parse(value).toInstant(ZoneOffset.UTC);
+        } catch (DateTimeParseException ignored) {
+            // As in the other operations, a time that cannot be read counts as missing.
+            return null;
+        }
     }
 
     private Instant parseInstant(String value) {

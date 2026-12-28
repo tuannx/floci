@@ -4,7 +4,6 @@ import io.floci.aws.core.common.AwsArnShapes;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JacksonConfig;
-import io.floci.aws.core.common.ServicePrincipals;
 import io.floci.aws.services.iam.AssumeRolePolicyEvaluator;
 import io.floci.aws.services.iam.IamAuthorizedActions;
 import io.floci.aws.services.iam.IamPolicyEvaluator;
@@ -42,10 +41,8 @@ public final class RedshiftRoleAccess {
 
     private static final String SQLSTATE_INSUFFICIENT_PRIVILEGE = "42501";
     private static final String SQLSTATE_INTERNAL = "XX000";
-    /** The action the policies Amazon Redshift's guide gives the roles of a chain allow each hop. */
-    private static final String CHAIN_HOP_ACTION = IamAuthorizedActions.roleChainAction("redshift");
-    /** Amazon Redshift allows chaining up to 10 IAM roles in a single comma-separated {@code IAM_ROLE} value. */
-    public static final int MAX_ROLE_CHAIN_LENGTH = 10;
+    /** What Amazon Redshift's guides say a comma-separated {@code IAM_ROLE} value has to be. */
+    private static final IamAuthorizedActions.RoleChain CHAIN = IamAuthorizedActions.roleChain("redshift");
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final String UPPER_ALPHANUMERIC = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -116,13 +113,14 @@ public final class RedshiftRoleAccess {
     }
 
     /**
-     * Parsed sequence of 1 to {@link #MAX_ROLE_CHAIN_LENGTH} IAM role ARNs separated by commas with no whitespace.
+     * Parsed sequence of the IAM role ARNs of a chain, separated by commas with no whitespace, no more than Amazon
+     * Redshift takes.
      */
     public record RoleChain(List<String> roleArns) {
         public RoleChain {
-            if (roleArns == null || roleArns.isEmpty() || roleArns.size() > MAX_ROLE_CHAIN_LENGTH) {
+            if (roleArns == null || roleArns.isEmpty() || roleArns.size() > CHAIN.maximum()) {
                 throw new IllegalArgumentException(
-                        "Role chain must contain between 1 and " + MAX_ROLE_CHAIN_LENGTH + " roles");
+                        "Role chain must contain between 1 and " + CHAIN.maximum() + " roles");
             }
             roleArns = List.copyOf(roleArns);
         }
@@ -135,9 +133,9 @@ public final class RedshiftRoleAccess {
                 throw new S3CopySimulator.S3TransferException(SQLSTATE_INSUFFICIENT_PRIVILEGE,
                         e.getMessage(), e.getCause());
             }
-            if (roles.size() > MAX_ROLE_CHAIN_LENGTH) {
+            if (roles.size() > CHAIN.maximum()) {
                 throw new S3CopySimulator.S3TransferException(SQLSTATE_INSUFFICIENT_PRIVILEGE,
-                        "IAM Role chain exceeds maximum of " + MAX_ROLE_CHAIN_LENGTH + " roles", null);
+                        "IAM Role chain exceeds maximum of " + CHAIN.maximum() + " roles", null);
             }
             return new RoleChain(roles);
         }
@@ -178,16 +176,23 @@ public final class RedshiftRoleAccess {
      */
     public static RoleSession resolveRoleSession(String iamRoleArn, IamService iamService,
                                           String clusterAccountId, List<String> associatedRoleArns) {
-        return resolveRoleSession(iamRoleArn, iamService, clusterAccountId, associatedRoleArns, ROLE_SESSION_TTL);
+        return resolveRoleSession(iamRoleArn, iamService, new RedshiftRoleCaller(clusterAccountId, associatedRoleArns));
     }
 
-    public static RoleSession resolveRoleSession(String iamRoleArn, IamService iamService,
-                                          String clusterAccountId, List<String> associatedRoleArns,
-                                          Duration sessionTtl) {
+    public static RoleSession resolveRoleSession(String iamRoleArn, IamService iamService, RedshiftRoleCaller caller) {
+        return resolveRoleSession(iamRoleArn, iamService, caller, ROLE_SESSION_TTL);
+    }
+
+    /** As above, with a session lasting {@code sessionTtl}. */
+    public static RoleSession resolveRoleSession(String iamRoleArn, IamService iamService, RedshiftRoleCaller caller,
+                                                 Duration sessionTtl) {
+        String clusterAccountId = caller.accountId();
+        List<String> associatedRoleArns = caller.associatedRoleArns();
         RoleChain chain = RoleChain.parse(iamRoleArn);
         String firstRoleArn = chain.first();
         AwsArnUtils.Arn firstParsed = AwsArnUtils.parse(firstRoleArn);
-        if (clusterAccountId != null && !clusterAccountId.equals(firstParsed.accountId())) {
+        if (CHAIN.attachedInAccount() && clusterAccountId != null
+                && !clusterAccountId.equals(firstParsed.accountId())) {
             throw new S3CopySimulator.S3TransferException(SQLSTATE_INSUFFICIENT_PRIVILEGE,
                     "IAM Role '" + firstRoleArn
                             + "' could not be assumed: cross-account role ARNs must be chained from a cluster "
@@ -205,12 +210,10 @@ public final class RedshiftRoleAccess {
             throw new S3CopySimulator.S3TransferException(SQLSTATE_INSUFFICIENT_PRIVILEGE,
                     "IAM Role '" + firstRoleArn + "' could not be assumed: role does not exist", null);
         }
-        if (clusterAccountId != null
-                && !ROLE_TRUST_POLICY_EVALUATOR.allowsService(
-                        firstRole.get().getAssumeRolePolicyDocument(), ServicePrincipals.of("redshift"))) {
+        if (clusterAccountId != null && !ROLE_TRUST_POLICY_EVALUATOR.allowsService(firstRole.get(), caller.service())) {
             throw new S3CopySimulator.S3TransferException(SQLSTATE_INSUFFICIENT_PRIVILEGE,
                     "IAM Role '" + firstRoleArn + "' could not be assumed: trust policy does not allow "
-                            + ServicePrincipals.of("redshift"),
+                            + caller.service().description(),
                     null);
         }
 
@@ -238,14 +241,15 @@ public final class RedshiftRoleAccess {
      */
     private static void verifyChainHop(String sourceRoleArn, String targetRoleArn, IamService iamService) {
         String refused = "IAM Role '" + targetRoleArn + "' could not be assumed by '" + sourceRoleArn + "': ";
-        if (!AwsArnUtils.parse(sourceRoleArn).partition().equals(AwsArnUtils.parse(targetRoleArn).partition())) {
+        if (CHAIN.assumedInPartition()
+                && !AwsArnUtils.parse(sourceRoleArn).partition().equals(AwsArnUtils.parse(targetRoleArn).partition())) {
             throw new S3CopySimulator.S3TransferException(SQLSTATE_INSUFFICIENT_PRIVILEGE,
                     refused + "cannot assume role across partitions", null);
         }
         Optional<String> refusal;
         try {
             refusal = new RoleAssumptionAuthorizer(iamService, ROLE_POLICY_EVALUATOR, ROLE_TRUST_POLICY_EVALUATOR)
-                    .refusal(sourceRoleArn, CHAIN_HOP_ACTION, targetRoleArn, null, Map.of());
+                    .refusal(sourceRoleArn, CHAIN.action(), targetRoleArn, null, Map.of());
         } catch (AwsException e) {
             throw new S3CopySimulator.S3TransferException(SQLSTATE_INSUFFICIENT_PRIVILEGE,
                     refused + e.getMessage(), e);

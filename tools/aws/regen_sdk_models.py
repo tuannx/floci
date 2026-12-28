@@ -2,8 +2,11 @@
 """Regenerate src/main/aws-sdk-models/<service>.json from botocore's models.
 
 A universal target, `aws-sdk:<service>:<apiAction>`, carries the request of any AWS SDK action. These files hold what
-such a request is written from for a service that speaks an AWS JSON protocol: the headers' values, each operation's
-input shape, and for every shape reachable from one its type and members.
+such a request is written from for a service that speaks an AWS JSON protocol, REST JSON, Query or EC2's form of
+Query: the protocol, the headers' values, each operation's input shape, and for every shape reachable from one its type
+and members. A REST JSON file also gives each operation's method and URI, a structure's payload member, and where a
+member goes and under what name. A Query file gives the API version, and the names of a list's items and of a map's keys
+and values where they are not `member`, `key` and `value`.
 
 A file is written for each such model whose requests are signed with a credential scope Floci's service catalog serves
 (`served_namespaces.credential_scopes` reads them), so a service Floci adds gets its file at the next regeneration and
@@ -37,15 +40,28 @@ from served_namespaces import CATALOG, credential_scopes
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = REPO_ROOT / "src/main/aws-sdk-models"
 
-METADATA = ("jsonVersion", "targetPrefix", "endpointPrefix", "signingName")
+METADATA = {"json": ("jsonVersion", "targetPrefix", "endpointPrefix", "signingName"),
+            "rest-json": ("endpointPrefix", "signingName"),
+            "query": ("apiVersion", "endpointPrefix", "signingName"),
+            "ec2": ("apiVersion", "endpointPrefix", "signingName")}
+REST_MEMBER = ("location", "locationName", "jsonvalue")
 # AWS takes `Null` for DynamoDB's NULL beside the SDK's `Nul`, measured with CreateSchedule (floci-io/floci#12084).
 ALSO_NAMED = {"NULL": ["Null"]}
 SCALARS = ("string", "integer", "long", "boolean", "timestamp", "blob", "double", "float")
 
 
+def protocol_of(model: dict) -> str | None:
+    """The protocol a request to `model` is written in: the first of `METADATA` it speaks."""
+    spoken = (model["metadata"].get("protocol"), *model["metadata"].get("protocols", []))
+    return next((protocol for protocol in METADATA if protocol in spoken), None)
+
+
 def reduce(model: dict) -> dict:
     """What a request to any operation of `model` is written from."""
     shapes = model["shapes"]
+    protocol = protocol_of(model)
+    rest = protocol == "rest-json"
+    query = protocol in ("query", "ec2")
 
     def plain(name: str) -> bool:
         return shapes[name]["type"] in SCALARS and "timestampFormat" not in shapes[name]
@@ -53,7 +69,16 @@ def reduce(model: dict) -> dict:
     def ref(name: str) -> str:
         return shapes[name]["type"] if plain(name) else name
 
-    def named(key: str, entry: dict) -> dict:
+    def wire_name(key: str, spec: dict) -> str:
+        name = spec.get("locationName", key)
+        return spec.get("queryName", name[:1].upper() + name[1:]) if protocol == "ec2" else name
+
+    def named(key: str, spec: dict) -> dict:
+        entry = {"shape": ref(spec["shape"])}
+        if rest:
+            entry.update({trait: spec[trait] for trait in REST_MEMBER if trait in spec})
+        if query and wire_name(key, spec) != key:
+            entry["locationName"] = wire_name(key, spec)
         if member_name(key) != key:
             entry["sdkName"] = member_name(key)
         if key in ALSO_NAMED:
@@ -65,31 +90,46 @@ def reduce(model: dict) -> dict:
             raise ValueError(f"the shape {name} is named as a scalar type is")
         shape = shapes[name]
         kept: dict = {"type": shape["type"]}
+        if query and shape.get("flattened"):
+            raise ValueError(f"the shape {name} is flattened, which SdkQueryRequest does not write")
         if shape["type"] == "structure":
-            kept["members"] = {key: named(key, {"shape": ref(spec["shape"])})
-                               for key, spec in shape.get("members", {}).items()}
+            kept["members"] = {key: named(key, spec) for key, spec in shape.get("members", {}).items()}
+            if rest and "payload" in shape:
+                kept["payload"] = shape["payload"]
         elif shape["type"] == "list":
             kept["member"] = ref(shape["member"]["shape"])
+            if protocol == "query" and "locationName" in shape["member"]:
+                kept["memberName"] = shape["member"]["locationName"]
         elif shape["type"] == "map":
             kept["value"] = ref(shape["value"]["shape"])
+            if query:
+                kept.update({f"{part}Name": shape[part]["locationName"] for part in ("key", "value")
+                             if "locationName" in shape[part]})
         elif "timestampFormat" in shape:
             kept["timestampFormat"] = shape["timestampFormat"]
         return kept
 
+    def streams(operation: dict) -> bool:
+        """EventBridge Scheduler answers that an action whose request is an event stream is not valid."""
+        members = shapes[operation["input"]["shape"]].get("members", {}) if "input" in operation else {}
+        return any(shapes[member["shape"]].get("eventstream") for member in members.values())
+
     operations = {}
     for name, operation in sorted(model["operations"].items()):
+        if streams(operation):
+            continue
         if action_name(name)[:1].upper() + action_name(name)[1:] != name:
             raise ValueError(f"the operation {name} is not its action name with the first letter raised")
-        operations[action_name(name)] = {"input": operation["input"]["shape"]} if "input" in operation else {}
-    inputs = [operation["input"] for operation in operations.values() if operation]
+        call = {"method": operation["http"]["method"], "uri": operation["http"]["requestUri"]} if rest else {}
+        if "input" in operation:
+            call["input"] = operation["input"]["shape"]
+        operations[action_name(name)] = call
+    inputs = [operation["input"] for operation in operations.values() if "input" in operation]
     kept = {name: entry(name)
             for name in reached(inputs, lambda name: [child for child in referred(shapes[name]) if not plain(child)])}
-    metadata = {key: model["metadata"][key] for key in METADATA if key in model["metadata"]}
+    metadata = {"protocol": protocol,
+                **{key: model["metadata"][key] for key in METADATA[protocol] if key in model["metadata"]}}
     return {"metadata": metadata, "operations": operations, "shapes": dict(sorted(kept.items()))}
-
-
-def speaks_json(model: dict) -> bool:
-    return "json" in (model["metadata"].get("protocol"), *model["metadata"].get("protocols", []))
 
 
 def served_scopes() -> set[str]:
@@ -103,7 +143,7 @@ def served(models: dict[str, dict], scopes: set[str]) -> dict[str, dict]:
 
 
 def written(models: dict[str, dict], scopes: set[str]) -> dict[str, dict]:
-    return {name: model for name, model in served(models, scopes).items() if speaks_json(model)}
+    return {name: model for name, model in served(models, scopes).items() if protocol_of(model)}
 
 
 def render(document: dict) -> str:

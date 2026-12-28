@@ -27,6 +27,9 @@ import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.net.URI;
 import java.time.Duration;
@@ -57,6 +60,10 @@ class DynamoDbImportExportCallerAccessIntegrationTest {
     private static final List<String> EXPORT_WRITES =
             List.of("s3:AbortMultipartUpload", "s3:PutObject", "s3:PutObjectAcl");
     private static final String THROUGH_S3 = "s3.us-east-1.amazonaws.com";
+    private static final String DYNAMODB = "dynamodb.amazonaws.com";
+    private static final String S3 = "s3.amazonaws.com";
+    /** The address the test's requests arrive from, the loopback whichever way it is reached. */
+    private static final List<String> LOOPBACK = List.of("127.0.0.0/8", "::1/128");
 
     @TestHTTPResource("/")
     static URI baseUri;
@@ -128,6 +135,69 @@ class DynamoDbImportExportCallerAccessIntegrationTest {
         }
     }
 
+    /**
+     * The IAM user guide: "When FAS requests are made, aws:CalledVia, aws:CalledViaFirst, and aws:CalledViaLast
+     * condition keys are populated with the service principal of the service that initiated the FAS call", and its
+     * aws:CalledVia example of a chain: "the aws:CalledVia key in the request context includes
+     * cloudformation.amazonaws.com and dynamodb.amazonaws.com, in that order". An import's reads of its bucket are
+     * called via DynamoDB, and S3's kms:Decrypt for them via DynamoDB first and S3 last: a caller allowed them only so
+     * has its items loaded, and one allowed the key only with the chain the other way round has the import fail.
+     */
+    @Test
+    void anImportsReadsAreCalledViaDynamoDbAndItsKeyViaDynamoDbThenS3() {
+        String key = DynamoDbEnforcementFixtures.customerManagedKey(baseUri);
+        String table = tableName();
+        User user = userWith(statement("Allow", "dynamodb:ImportTable", tableArn(table)) + ","
+                + readsCalledViaDynamoDb(table) + ","
+                + allowedWhen(List.of("kms:Decrypt"), key, Map.of("aws:CalledViaFirst", DYNAMODB,
+                        "aws:CalledViaLast", S3)));
+
+        ImportTableDescription done = runImport(user, table, key);
+
+        assertEquals(ImportStatus.COMPLETED, done.importStatus(), done.failureMessage());
+
+        String reversed = tableName();
+        User refused = userWith(statement("Allow", "dynamodb:ImportTable", tableArn(reversed)) + ","
+                + readsCalledViaDynamoDb(reversed) + ","
+                + allowedWhen(List.of("kms:Decrypt"), key, Map.of("aws:CalledViaFirst", S3,
+                        "aws:CalledViaLast", DYNAMODB)));
+
+        ImportTableDescription failed = runImport(refused, reversed, key);
+
+        assertEquals(ImportStatus.FAILED, failed.importStatus());
+        assertEquals("S3AccessDenied", failed.failureCode());
+        assertTrue(failed.failureMessage().startsWith("User: arn:aws:iam::000000000000:user/" + refused.name()
+                + " is not authorized to perform: kms:Decrypt on resource: " + key), failed.failureMessage());
+    }
+
+    /**
+     * The forward access sessions page: "A FAS request can occur after an initial request reaches a public AWS service
+     * endpoint. In this case, subsequent FAS requests use the same aws:SourceIP condition key value". The reads an
+     * import makes as its caller carry the address its ImportTable came from, so a caller allowed them from that
+     * address has the items loaded, and one allowed them from another alone has the import fail.
+     */
+    @Test
+    void anImportsReadsCarryTheAddressItsRequestCameFrom() {
+        String table = tableName();
+        User user = userWith(statement("Allow", "dynamodb:ImportTable", tableArn(table)) + ","
+                + readsFrom(table, LOOPBACK));
+
+        ImportTableDescription done = runImport(user, table, null);
+
+        assertEquals(ImportStatus.COMPLETED, done.importStatus(), done.failureMessage());
+
+        String elsewhere = tableName();
+        User refused = userWith(statement("Allow", "dynamodb:ImportTable", tableArn(elsewhere)) + ","
+                + readsFrom(elsewhere, List.of("203.0.113.0/24")));
+
+        ImportTableDescription failed = runImport(refused, elsewhere, null);
+
+        assertEquals(ImportStatus.FAILED, failed.importStatus());
+        assertEquals("S3AccessDenied", failed.failureCode());
+        assertTrue(failed.failureMessage().startsWith("User: arn:aws:iam::000000000000:user/" + refused.name()
+                + " is not authorized to perform: s3:"), failed.failureMessage());
+    }
+
     @Test
     void anExportAllowedTheWritesOfItsFilesDeliversItsManifest() {
         String table = tableName();
@@ -153,6 +223,7 @@ class DynamoDbImportExportCallerAccessIntegrationTest {
         ExportDescription done = runExport(user, table);
 
         assertEquals(ExportStatus.FAILED, done.exportStatus());
+        assertEquals("S3AccessDenied", done.failureCode());
         assertTrue(done.failureMessage().startsWith("User: arn:aws:iam::000000000000:user/" + user.name()
                 + " is not authorized to perform: " + missing + " on resource: arn:aws:s3:::" + table + "-output/"),
                 done.failureMessage());
@@ -228,6 +299,37 @@ class DynamoDbImportExportCallerAccessIntegrationTest {
     private static String importReads(String table, List<String> actions) {
         return statement("Allow", actions, "arn:aws:s3:::" + table + "-input") + ","
                 + statement("Allow", actions, "arn:aws:s3:::" + table + "-input/*");
+    }
+
+    /** The reads of the input bucket of {@code table}'s import and of its objects, when called via DynamoDB. */
+    private static String readsCalledViaDynamoDb(String table) {
+        Map<String, String> viaDynamoDb = Map.of("aws:CalledVia", DYNAMODB);
+        return allowedWhen(IMPORT_READS, "arn:aws:s3:::" + table + "-input", viaDynamoDb) + ","
+                + allowedWhen(IMPORT_READS, "arn:aws:s3:::" + table + "-input/*", viaDynamoDb);
+    }
+
+    /** The reads of the input bucket of {@code table}'s import and of its objects, from an address in a range. */
+    private static String readsFrom(String table, List<String> ranges) {
+        StringBuilder statements = new StringBuilder();
+        for (String resource : List.of("arn:aws:s3:::" + table + "-input", "arn:aws:s3:::" + table + "-input/*")) {
+            ObjectNode statement = JsonNodeFactory.instance.objectNode().put("Effect", "Allow");
+            IMPORT_READS.forEach(statement.putArray("Action")::add);
+            ArrayNode from = statement.put("Resource", resource).putObject("Condition").putObject("IpAddress")
+                    .putArray("aws:SourceIp");
+            ranges.forEach(from::add);
+            statements.append(statements.isEmpty() ? "" : ",").append(statement.toPrettyString());
+        }
+        return statements.toString();
+    }
+
+    /** {@code actions} on {@code resource}, allowed where each of {@code keys} holds its value. */
+    private static String allowedWhen(List<String> actions, String resource, Map<String, String> keys) {
+        ObjectNode statement = JsonNodeFactory.instance.objectNode().put("Effect", "Allow");
+        actions.forEach(statement.putArray("Action")::add);
+        ObjectNode equal = statement.put("Resource", resource).putObject("Condition")
+                .putObject("ForAnyValue:StringEquals");
+        keys.forEach(equal::put);
+        return statement.toPrettyString();
     }
 
     /** {@code actions} on the objects of the output bucket of {@code table}'s export. */

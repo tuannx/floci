@@ -32,6 +32,7 @@ import com.github.dockerjava.api.model.Network;
 import com.github.dockerjava.api.model.NetworkSettings;
 import com.github.dockerjava.api.model.Statistics;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.Digests;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.docker.ContainerBuilder;
@@ -51,6 +52,7 @@ import io.floci.aws.services.iam.model.SessionCreds;
 import io.floci.aws.services.lambda.launcher.BootstrapProcess;
 import io.floci.aws.services.lambda.launcher.LambdaExecutionRoleCredentials;
 import io.floci.aws.services.s3.S3Service;
+import io.floci.aws.services.s3.model.S3Object;
 import io.floci.aws.testing.ParallelLocks;
 import io.floci.core.docker.ContainerTeardown;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
@@ -102,6 +104,7 @@ import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -138,6 +141,8 @@ class EmrClusterStorageTest {
 
     private static final String IMAGE = "public.ecr.aws/emr-serverless/hive/emr-7.5.0:latest";
     private static final String HOST = "ip-10-0-0-1.ec2.internal";
+    // Where a node's key store is in the certificate files copied into its container.
+    private static final String KEY_STORE_ENTRY = "usr/share/aws/emr/security/conf/keystore.jks";
     // A cluster's Hue, its hue-ini setting its time zone, the cluster's Livy and Oozie servers and HiveServer2 at their
     // ports, and the role of its instance profile.
     private static final ClusterStorage.Hue HUE = new ClusterStorage.Hue("gethue/hue:4.11.0", 1024, 8888,
@@ -167,6 +172,12 @@ class EmrClusterStorageTest {
             .onNodes(List.of(CORE_NODE, TASK_NODE), 1, "s3://logs/j-1/containers/");
     private static final ClusterStorage.Yarn CORE_ONLY = new ClusterStorage.Yarn(4096, 4)
             .onNodes(List.of(CORE_NODE), 1, "s3://logs/j-1/containers/");
+    // A core node whose group gives its HDFS a key length of its own, beside the primary node's.
+    private static final ClusterStorage.Yarn OWN_KEY_LENGTH = new ClusterStorage.Yarn(4096, 4)
+            .onNodes(List.of(new ClusterStorage.Node("1-1", CORE_HOST, true, null, null, null,
+                    Map.of("dfs.encrypt.data.transfer.cipher.key.bitlength", "128"), null, null, null), TASK_NODE), 1,
+                    "s3://logs/j-1/containers/")
+            .withHdfsSite(Map.of("dfs.encrypt.data.transfer.cipher.key.bitlength", "256"));
     // A cluster with Hive, whose EC2 instance profile's role is r, with no core-site or hive-site.
     private static final ClusterStorage.HiveMetastore METASTORE =
             new ClusterStorage.HiveMetastore("arn:aws:iam::123456789012:role/r", Map.of());
@@ -262,9 +273,10 @@ class EmrClusterStorageTest {
         verify(spec, times(3)).withJavaTrustStore();
         verify(spec, times(2)).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(
                 "n=1; if [ -n \"$FLOCI_NODE_CORE\" ]; then " + HADOOP_OPENS + " hdfs datanode & n=2; fi;")));
-        // It is ready once the ResourceManager knows it, not when it starts.
+        // It is ready once the ResourceManager knows it, not when it starts, asked over HTTPS where it serves it.
         verify(spec, times(2)).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(
-                "until curl -sf -m 5 \"http://$FLOCI_HDFS_HOST:8088/ws/v1/cluster/nodes?states=RUNNING\""
+                "until curl -sfk -m 5 \"http${FLOCI_YARN_HTTPS:+s}://$FLOCI_HDFS_HOST:8088/ws/v1/cluster/nodes"
+                        + "?states=RUNNING\""
                         + " | grep -q \"\\\"nodeHostName\\\":\\\"$FLOCI_NODE_HOST\\\"\"")));
         verify(spec, times(2)).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(
                 "grep -q \"$FLOCI_NODE_HOST:9866\"")));
@@ -295,10 +307,457 @@ class EmrClusterStorageTest {
                 () -> new ClusterStorage.Yarn(4096, 4).onNodes(List.of(CORE_NODE, TASK_NODE), 2, null), NOT_STOPPED);
 
         verify(spec, times(3)).withEnv("FLOCI_HDFS_REPLICATION", "2");
+        verify(spec, never()).withEnv(eq("FLOCI_HDFS_SITE"), any());
         verify(spec, times(3)).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(
                 "<name>dfs.replication</name><value>${FLOCI_HDFS_REPLICATION:-1}</value>")
                 && entrypoint.get(2).contains("datanode_name=; [ -z \"$FLOCI_NODE_HOST\" ] || datanode_name=\"<property>"
                         + "<name>dfs.datanode.hostname</name><value>$FLOCI_NODE_HOST</value></property>\"")));
+    }
+
+    @Test
+    void everyNodesHdfsSiteEndsWithTheSettingsItsSecurityConfigurationGaveTheCluster() {
+        nodesStart(coreName, taskName);
+
+        SparkJobRunner.Storage started = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE,
+                "floci-network", null, () -> TWO_NODES.withHdfsSite(Map.of("dfs.encrypt.data.transfer", "true")),
+                NOT_STOPPED);
+
+        verify(spec, times(3)).withEnv("FLOCI_HDFS_SITE",
+                "<property><name>dfs.encrypt.data.transfer</name><value>true</value></property>");
+        verify(spec, times(3)).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(
+                "<value>$FLOCI_HDFS_BIND:9867</value></property>\" \"$FLOCI_HDFS_SITE\" '</configuration>'"
+                        + " > /tmp/floci-hdfs-conf/hdfs-site.xml")));
+        // The steps, clients of its HDFS on the primary node, as its daemons there.
+        assertEquals(Map.of("dfs.encrypt.data.transfer", "true"), started.hdfsSite());
+    }
+
+    @Test
+    void aNodeWhoseGroupGivesItsHdfsOtherSettingsThanThePrimaryNodesRunsItsDaemonsWithThem() {
+        nodesStart(coreName, taskName);
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null,
+                () -> OWN_KEY_LENGTH, NOT_STOPPED);
+
+        verify(spec).withEnv("FLOCI_HDFS_SITE", "<property><name>dfs.encrypt.data.transfer.cipher.key.bitlength"
+                + "</name><value>128</value></property>");
+        // The primary node and the task node, whose group has none of its own.
+        verify(spec, times(2)).withEnv("FLOCI_HDFS_SITE", "<property><name>"
+                + "dfs.encrypt.data.transfer.cipher.key.bitlength</name><value>256</value></property>");
+    }
+
+    @Test
+    void aPrimaryNodeWhoseYarnServesHttpsPublishesItsHttpsPortsAndIsReadOverHttps() {
+        when(lifecycle.probeContainer(hdfsName)).thenReturn(ContainerLiveness.NOT_RUNNING);
+        when(lifecycle.createAndStart(any())).thenReturn(new ContainerLifecycleManager.ContainerInfo("c-7", Map.of()));
+        when(lifecycle.probeContainer("c-7")).thenReturn(ContainerLiveness.RUNNING);
+        when(lifecycle.resolveContainerNetworkIp("c-7", hdfsName)).thenReturn("172.18.0.8");
+        ContainerExecStubs.completeEveryExec(docker, "c-7", 0L, "", "");
+        Map<String, String> https = Map.of(EmrService.YARN_HTTP_POLICY, EmrService.HTTPS_ONLY);
+
+        SparkJobRunner.Storage started = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE,
+                "floci-network", null, () -> new ClusterStorage.Yarn(4096, 4).withYarnSite(https)
+                        .withMapredSite(Map.of(EmrService.JOB_HISTORY_HTTP_POLICY, EmrService.HTTPS_ONLY)),
+                NOT_STOPPED);
+
+        // Its daemons take the policies, and what reads them reads them over HTTPS.
+        verify(spec).withEnv("FLOCI_HDFS_YARN_SITE",
+                "<property><name>yarn.http.policy</name><value>HTTPS_ONLY</value></property>");
+        verify(spec).withEnv("FLOCI_YARN_HTTPS", "1");
+        verify(spec).withEnv("FLOCI_JOB_HISTORY_HTTPS_PORT", "19890");
+        verify(spec).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(
+                "\"<property><name>mapreduce.jobhistory.webapp.https.address</name>"
+                        + "<value>$FLOCI_HDFS_HOST:19890</value></property>\"")
+                && entrypoint.get(2).contains("until curl -sfk -m 5 http${FLOCI_JOB_HISTORY_HTTPS_PORT:+s}://"
+                        + "$(cat /tmp/floci-hdfs-bind):${FLOCI_JOB_HISTORY_HTTPS_PORT:-19888}/ws/v1/history/info")));
+        // Its interfaces on their HTTPS ports: the ResourceManager's is its HTTP one's.
+        verify(spec).withLoopbackPortBinding(EmrClusterStorage.RESOURCE_MANAGER_WEB_PORT, 0);
+        verify(spec).withLoopbackPortBinding(EmrServerlessSparkRunner.JOB_HISTORY_HTTPS_PORT, 0);
+        verify(spec).withLoopbackPortBinding(EmrClusterStorage.NODE_MANAGER_HTTPS_PORT, 0);
+        verify(spec, never()).withLoopbackPortBinding(EmrServerlessSparkRunner.JOB_HISTORY_WEB_PORT, 0);
+        verify(spec, never()).withLoopbackPortBinding(EmrClusterStorage.NODE_MANAGER_WEB_PORT, 0);
+        // The steps' jobs, clients of its YARN, take the policy too.
+        assertEquals(https, started.yarnSite());
+    }
+
+    @Test
+    void eachNodeReadsThePrimaryNodesYarnOverHttpsWhereItServesItWhateverItsOwnNodeManagerServes() {
+        nodesStart(coreName, taskName);
+        ClusterStorage.Yarn yarn = new ClusterStorage.Yarn(4096, 4)
+                .onNodes(List.of(new ClusterStorage.Node("1-1", CORE_HOST, true, null, null, null, null, null,
+                        Map.of(EmrService.YARN_HTTP_POLICY, "HTTP_ONLY"), null), TASK_NODE), 1,
+                        "s3://logs/j-1/containers/")
+                .withYarnSite(Map.of(EmrService.YARN_HTTP_POLICY, EmrService.HTTPS_ONLY));
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn,
+                NOT_STOPPED);
+
+        verify(spec, times(3)).withEnv("FLOCI_YARN_HTTPS", "1");
+        verify(spec, never()).withEnv(eq("FLOCI_JOB_HISTORY_HTTPS_PORT"), anyString());
+        // The core node's NodeManager serves HTTP, as its group says.
+        verify(spec).withEnv("FLOCI_HDFS_YARN_SITE",
+                "<property><name>yarn.http.policy</name><value>HTTP_ONLY</value></property>");
+        verify(spec, times(2)).withEnv("FLOCI_HDFS_YARN_SITE",
+                "<property><name>yarn.http.policy</name><value>HTTPS_ONLY</value></property>");
+    }
+
+    @Test
+    void eachNodeManagerOfAClusterWhoseHiveShufflesThroughTezsOwnHandlerRunsItBesideMapReducesAndItsStepsAreTold() {
+        nodesStart(coreName, taskName);
+
+        SparkJobRunner.Storage started = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE,
+                "floci-network", null, () -> TWO_NODES.withTezShuffle(true), NOT_STOPPED);
+
+        // The primary node, which works, and the core and task nodes.
+        verify(spec, times(3)).withEnv("FLOCI_TEZ_SHUFFLE", "1");
+        assertEquals(EmrClusterStorage.TEZ_SHUFFLE_SERVICE, started.tezShuffle());
+        verify(spec, atLeastOnce()).withEntrypoint(argThat(entrypoint -> {
+            String script = entrypoint.get(2);
+            return script.contains("<property><name>yarn.nodemanager.aux-services</name>"
+                    + "<value>mapreduce_shuffle${FLOCI_TEZ_SHUFFLE:+,tez_shuffle}</value></property>")
+                    && script.contains("tez_shuffle=; [ -z \"$FLOCI_TEZ_SHUFFLE\" ] || tez_shuffle=\""
+                            + "<property><name>yarn.nodemanager.aux-services.tez_shuffle.class</name>"
+                            + "<value>org.apache.tez.auxservices.ShuffleHandler</value></property>"
+                            + "<property><name>yarn.nodemanager.aux-services.tez_shuffle.classpath</name>"
+                            + "<value>/usr/lib/tez/tez-aux-services.jar</value></property>\"")
+                    && script.contains(" \"$tez_shuffle\" \"$timeline\" \"$FLOCI_HDFS_YARN_SITE\" '</configuration>'"
+                            + " > /tmp/floci-hdfs-conf/yarn-site.xml");
+        }));
+        // A node made before it runs is made anew.
+        assertNotEquals(EmrClusterStorage.nodeSpec(TWO_NODES, true, null),
+                EmrClusterStorage.nodeSpec(TWO_NODES.withTezShuffle(true), true, null));
+    }
+
+    @Test
+    void aClusterWhoseNodeManagersServeMapReducesShuffleAloneLeavesItsStepsTezOnIt() {
+        nodesStart(coreName, taskName);
+
+        SparkJobRunner.Storage started = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE,
+                "floci-network", null, () -> TWO_NODES, NOT_STOPPED);
+
+        verify(spec, never()).withEnv(eq("FLOCI_TEZ_SHUFFLE"), anyString());
+        assertNull(started.tezShuffle());
+    }
+
+    @Test
+    void aClusterWhoseYarnServesHttpReadsItOverHttp() {
+        nodesStart(coreName, taskName);
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> TWO_NODES,
+                NOT_STOPPED);
+
+        verify(spec, never()).withEnv(eq("FLOCI_YARN_HTTPS"), anyString());
+        verify(spec, never()).withEnv(eq("FLOCI_JOB_HISTORY_HTTPS_PORT"), anyString());
+        verify(spec, never()).withEnv(eq("FLOCI_HDFS_YARN_SITE"), anyString());
+        verify(spec).withLoopbackPortBinding(EmrServerlessSparkRunner.JOB_HISTORY_WEB_PORT, 0);
+    }
+
+    @Test
+    void eachNodeOfAClusterWithCertificatesHoldsItsKeyStoresBeforeItsDaemonsStartAndServesTheShuffleOverTls()
+            throws Exception {
+        nodesStart(coreName, taskName);
+        List<byte[]> archives = certificatesCopiedBeforeStart();
+        ClusterStorage.Yarn yarn = TWO_NODES.withMapredSite(Map.of(EmrService.SHUFFLE_SSL, "true"))
+                .withTls(new ClusterStorage.Tls("arn:aws:s3:::certificates/artifacts/certs.zip",
+                        Map.of("ssl.server.exclude.cipher.list", "TLS_RSA_WITH_AES_128_CBC_SHA"), Map.of()));
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn,
+                NOT_STOPPED);
+
+        // The primary node and each of the others, at the root of their containers.
+        verify(lifecycle, never()).createAndStart(any());
+        assertEquals(3, archives.size());
+        verify(docker.copyArchiveToContainerCmd("c-1"), times(3)).withRemotePath("/");
+        Map<String, byte[]> entries = untar(archives.get(0));
+        assertTrue(entries.keySet().containsAll(List.of("usr/share/aws/emr/security/conf/keystore.jks",
+                "usr/share/aws/emr/security/conf/ssl-server.xml", "usr/share/aws/emr/security/conf/ssl-client.xml")),
+                entries.keySet()::toString);
+        assertTrue(new String(entries.get("usr/share/aws/emr/security/conf/ssl-server.xml"), UTF_8).contains(
+                "<name>ssl.server.exclude.cipher.list</name>\n  <value>TLS_RSA_WITH_AES_128_CBC_SHA</value>"));
+        // Its Hadoop configuration takes the files that name them, and MapReduce's settings.
+        verify(spec, times(3)).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(
+                "[ ! -f /usr/share/aws/emr/security/conf/ssl-server.xml ] || cp"
+                        + " /usr/share/aws/emr/security/conf/ssl-server.xml"
+                        + " /usr/share/aws/emr/security/conf/ssl-client.xml /tmp/floci-hdfs-conf || exit")));
+        verify(spec, times(3)).withEnv("FLOCI_HDFS_MAPRED_SITE",
+                "<property><name>mapreduce.shuffle.ssl.enabled</name><value>true</value></property>");
+    }
+
+    @Test
+    void aRunOnAClusterWithCertificatesHoldsItsPrimaryNodesFilesWithTheSslFilesInItsHadoopConfiguration()
+            throws Exception {
+        nodesStart(coreName, taskName);
+        List<byte[]> archives = certificatesCopiedBeforeStart();
+        ClusterStorage.Yarn yarn = TWO_NODES.withTls(new ClusterStorage.Tls(
+                "arn:aws:s3:::certificates/artifacts/certs.zip",
+                Map.of("ssl.server.exclude.cipher.list", "TLS_RSA_WITH_AES_128_CBC_SHA"), Map.of()));
+
+        SparkJobRunner.Storage onCluster = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE,
+                "floci-network", null, () -> yarn, NOT_STOPPED);
+
+        ByteArrayOutputStream files = new ByteArrayOutputStream();
+        onCluster.certificates().write(files);
+        Map<String, byte[]> entries = untar(files.toByteArray());
+        assertTrue(entries.keySet().containsAll(List.of("usr/share/aws/emr/security/conf/keystore.jks",
+                "usr/share/aws/emr/security/conf/truststore.jks", "etc/hadoop/conf/ssl-server.xml",
+                "etc/hadoop/conf/ssl-client.xml")), entries.keySet()::toString);
+        assertTrue(new String(entries.get("etc/hadoop/conf/ssl-server.xml"), UTF_8).contains(
+                "<value>TLS_RSA_WITH_AES_128_CBC_SHA</value>"));
+        // The key stores the primary node, started first, holds, the zip file read once for each node and no more.
+        assertArrayEquals(untar(archives.get(0)).get(KEY_STORE_ENTRY), entries.get(KEY_STORE_ENTRY));
+        verify(s3, times(3)).getObject("certificates", "artifacts/certs.zip");
+    }
+
+    @Test
+    void aRunInANamespaceTheStepsShareHoldsTheClustersCertificateFilesToo() throws Exception {
+        when(containerBuilder.resolveDockerNetwork(Optional.of("host"))).thenReturn(Optional.of("host"));
+        nodesStart();
+        certificatesCopiedBeforeStart();
+        ClusterStorage.Yarn yarn = new ClusterStorage.Yarn(4096, 4).withTls(new ClusterStorage.Tls(
+                "arn:aws:s3:::certificates/artifacts/certs.zip", Map.of(), Map.of()));
+
+        SparkJobRunner.Storage onCluster = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "host", null,
+                () -> yarn, NOT_STOPPED);
+
+        // Its primary node there runs HDFS alone, without them, so they are made from the zip file for its runs.
+        assertEquals("127.0.0.1", onCluster.hdfsAddress());
+        assertNotNull(keyStoreOf(onCluster));
+        verify(s3).getObject("certificates", "artifacts/certs.zip");
+    }
+
+    @Test
+    void aRunOnAClusterWhosePrimaryNodeFlociFoundRunningHoldsCertificateFilesMadeOnceForItsRuns() throws Exception {
+        when(containerBuilder.resolveDockerNetwork(Optional.of("host"))).thenReturn(Optional.of("host"));
+        when(lifecycle.probeContainer(hdfsName)).thenReturn(ContainerLiveness.RUNNING);
+        ClusterStorage.Yarn yarn = new ClusterStorage.Yarn(4096, 4).withTls(new ClusterStorage.Tls(
+                "arn:aws:s3:::certificates/artifacts/certs.zip", Map.of(), Map.of()));
+        runningOn(hdfsName, "host", EmrClusterStorage.primarySpec(true, null, yarn));
+        ContainerExecStubs.completeEveryExec(docker, hdfsName, 0L, "", "");
+        certificatesCopiedBeforeStart();
+
+        SparkJobRunner.Storage first = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "host", null,
+                () -> yarn, NOT_STOPPED);
+        SparkJobRunner.Storage second = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "host", null,
+                () -> yarn, NOT_STOPPED);
+
+        verify(lifecycle, never()).createAndStart(any(), any(Consumer.class));
+        verify(s3).getObject("certificates", "artifacts/certs.zip");
+        assertArrayEquals(keyStoreOf(first), keyStoreOf(second));
+    }
+
+    @Test
+    void aRunOnAClusterWithoutCertificatesHoldsNone() {
+        nodesStart(coreName, taskName);
+
+        SparkJobRunner.Storage onCluster = storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE,
+                "floci-network", null, () -> TWO_NODES, NOT_STOPPED);
+
+        assertNull(onCluster.certificates());
+    }
+
+    @Test
+    void aNodeWhoseGroupGivesItsCertificatesFilesOtherPropertiesHoldsThemAndTheOthersTheClusters() throws Exception {
+        nodesStart(coreName, taskName);
+        List<byte[]> archives = certificatesCopiedBeforeStart();
+        ClusterStorage.Tls tls = new ClusterStorage.Tls("arn:aws:s3:::certificates/artifacts/certs.zip", Map.of(),
+                Map.of());
+        ClusterStorage.Yarn yarn = new ClusterStorage.Yarn(4096, 4)
+                .onNodes(List.of(new ClusterStorage.Node("1-1", CORE_HOST, true, null, null, null, null, null, null,
+                        new ClusterStorage.Tls(tls.location(), Map.of("ssl.server.exclude.cipher.list",
+                                "TLS_RSA_WITH_AES_256_CBC_SHA"), Map.of())), TASK_NODE), 1, "s3://logs/j-1/containers/")
+                .withTls(tls);
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn,
+                NOT_STOPPED);
+
+        assertEquals(3, archives.size());
+        int excluding = 0;
+        for (byte[] archive : archives) {
+            String server = new String(untar(archive).get("usr/share/aws/emr/security/conf/ssl-server.xml"), UTF_8);
+            excluding += server.contains("<value>TLS_RSA_WITH_AES_256_CBC_SHA</value>") ? 1 : 0;
+        }
+        assertEquals(1, excluding);
+    }
+
+    @Test
+    void aPrimaryNodeWhoseSparkHistoryServerServesHttpsRunsItWithItsCertificatesOnItsHttpsPortAlone() {
+        nodesStart();
+        certificatesCopiedBeforeStart();
+        ClusterStorage.Yarn yarn = new ClusterStorage.Yarn(4096, 4).withSparkHistory(true)
+                .withTls(new ClusterStorage.Tls("arn:aws:s3:::certificates/artifacts/certs.zip", Map.of(), Map.of()))
+                .withSparkHistoryHttps(true);
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn,
+                NOT_STOPPED);
+
+        verify(spec).withEnv("FLOCI_SPARK_HISTORY_HTTPS_PORT", "18480");
+        verify(spec).withLoopbackPortBinding(EmrServerlessSparkRunner.SPARK_HISTORY_HTTPS_PORT, 0);
+        verify(spec, never()).withLoopbackPortBinding(EmrServerlessSparkRunner.SPARK_HISTORY_WEB_PORT, 0);
+        // It reads the image's Spark defaults, then its certificates' settings, from a file only hadoop reads, and
+        // Floci waits for it on its HTTPS port.
+        String defaults = "${SPARK_CONF_DIR:-/usr/lib/spark/conf}/spark-defaults.conf";
+        verify(spec, atLeastOnce()).withEntrypoint(argThat(entrypoint -> {
+            String script = entrypoint.get(2);
+            return script.contains("if [ -n \"$FLOCI_SPARK_HISTORY_HTTPS_PORT\" ]; then (umask 077; { [ ! -f \""
+                    + defaults + "\" ] || cat \"" + defaults + "\"; echo; cat "
+                    + "/usr/share/aws/emr/security/conf/spark-history-ssl.conf; } > /tmp/floci-spark-history.conf)"
+                    + " || exit 1; history=\"--properties-file /tmp/floci-spark-history.conf\"; fi; ")
+                    && script.contains("org.apache.spark.deploy.history.HistoryServer $history & n=$((n + 1)); ")
+                    && script.contains("until curl -sfk -m 5 http${FLOCI_SPARK_HISTORY_HTTPS_PORT:+s}://"
+                            + "$(cat /tmp/floci-hdfs-bind):${FLOCI_SPARK_HISTORY_HTTPS_PORT:-18080}/api/v1/version");
+        }));
+        // A primary node made before it serves HTTPS is made anew.
+        assertNotEquals(EmrClusterStorage.primarySpec(false, null, yarn.withSparkHistoryHttps(false)),
+                EmrClusterStorage.primarySpec(false, null, yarn));
+    }
+
+    @Test
+    void aPrimaryNodeWhoseSparkHistoryServerServesHttpRunsItOnItsHttpPort() {
+        nodesStart();
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null,
+                () -> new ClusterStorage.Yarn(4096, 4).withSparkHistory(true), NOT_STOPPED);
+
+        verify(spec, never()).withEnv(eq("FLOCI_SPARK_HISTORY_HTTPS_PORT"), anyString());
+        verify(spec).withLoopbackPortBinding(EmrServerlessSparkRunner.SPARK_HISTORY_WEB_PORT, 0);
+        verify(spec, never()).withLoopbackPortBinding(EmrServerlessSparkRunner.SPARK_HISTORY_HTTPS_PORT, 0);
+    }
+
+    @Test
+    void aPrimaryNodeWhoseTezUiServesHttpsServesItsFilesOverTlsWithItsPemFilesAsTheDaemonsUser() {
+        nodesStart();
+        certificatesCopiedBeforeStart();
+        ClusterStorage.Yarn yarn = new ClusterStorage.Yarn(4096, 4).withHistories(true, true)
+                .withTls(new ClusterStorage.Tls("arn:aws:s3:::certificates/artifacts/certs.zip", Map.of(), Map.of()))
+                .withTezUiHttps(true);
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn,
+                NOT_STOPPED);
+
+        verify(spec).withEnv("FLOCI_TEZ_UI_HTTPS", "1");
+        verify(spec).withLoopbackPortBinding(EmrClusterStorage.TEZ_UI_PORT, 0);
+        // Root makes the key the daemons' user's and writes the server, which that user runs with the PEM files on the
+        // Tez UI's port, and Floci waits for it over HTTPS.
+        verify(spec, atLeastOnce()).withEntrypoint(argThat(entrypoint -> {
+            String script = entrypoint.get(2);
+            int root = script.indexOf("  if [ -n \"$FLOCI_TEZ_UI_HTTPS\" ]; then\n"
+                    + "    chown hadoop:hadoop /emr/instance-controller/emr-encryption/privateKey.pem || exit\n"
+                    + "    printf '%s\\n' 'import functools, http.server, ssl, sys'");
+            return root >= 0 && root < script.indexOf("exec setpriv --reuid=hadoop")
+                    && script.contains("'server.serve_forever()' > /tmp/floci-tez-ui.py || exit\n  fi\n")
+                    && script.contains("if [ -n \"$FLOCI_TEZ_UI_HTTPS\" ]; then python3 /tmp/floci-tez-ui.py"
+                            + " $FLOCI_HDFS_BIND 8080 /emr/instance-controller/emr-encryption/certificateChain.pem"
+                            + " /emr/instance-controller/emr-encryption/privateKey.pem /usr/lib/tez > /dev/null 2>&1 &"
+                            + " else python3 -m http.server 8080")
+                    && script.contains("until curl -sfk -m 5 http${FLOCI_TEZ_UI_HTTPS:+s}://"
+                            + "$(cat /tmp/floci-hdfs-bind):8080/tez-ui/ > /dev/null;");
+        }));
+        // A primary node made before it serves HTTPS is made anew.
+        assertNotEquals(EmrClusterStorage.primarySpec(false, null, yarn.withTezUiHttps(false)),
+                EmrClusterStorage.primarySpec(false, null, yarn));
+    }
+
+    @Test
+    void aPrimaryNodeWhoseTezUiServesHttpLeavesItsServerAsItWas() {
+        nodesStart();
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null,
+                () -> new ClusterStorage.Yarn(4096, 4).withHistories(true, true), NOT_STOPPED);
+
+        verify(spec, never()).withEnv(eq("FLOCI_TEZ_UI_HTTPS"), anyString());
+    }
+
+    // The key store a run on the cluster holds (SparkJobRunner.Storage#certificates).
+    private static byte[] keyStoreOf(SparkJobRunner.Storage onCluster) throws Exception {
+        ByteArrayOutputStream files = new ByteArrayOutputStream();
+        onCluster.certificates().write(files);
+        return untar(files.toByteArray()).get(KEY_STORE_ENTRY);
+    }
+
+    // The archives copied into each node's container before it starts, its certificates being the zip file of
+    // EmrCertificateFixtures at s3://certificates/artifacts/certs.zip, all its containers c-1.
+    private List<byte[]> certificatesCopiedBeforeStart() {
+        S3Object certificates = new S3Object("certificates", "artifacts/certs.zip",
+                EmrCertificateFixtures.certificatesZip(), "application/zip");
+        when(s3.headObject("certificates", "artifacts/certs.zip")).thenReturn(certificates);
+        when(s3.getObject("certificates", "artifacts/certs.zip")).thenReturn(certificates);
+        when(lifecycle.createAndStart(any(), any(Consumer.class))).thenAnswer(starting -> {
+            starting.<Consumer<String>>getArgument(1).accept("c-1");
+            return new ContainerLifecycleManager.ContainerInfo("c-1", Map.of());
+        });
+        CopyArchiveToContainerCmd copy = mock(CopyArchiveToContainerCmd.class, RETURNS_SELF);
+        List<byte[]> archives = new ArrayList<>();
+        when(copy.withTarInputStream(any())).thenAnswer(streaming -> {
+            archives.add(streaming.<InputStream>getArgument(0).readAllBytes());
+            return copy;
+        });
+        when(docker.copyArchiveToContainerCmd("c-1")).thenReturn(copy);
+        return archives;
+    }
+
+    @Test
+    void aNodeWhoseCertificatesCannotBeReadDoesNotStart() {
+        nodesStart(coreName, taskName);
+        when(s3.headObject("certificates", "certs.zip")).thenThrow(new AwsException("NoSuchKey",
+                "The specified key does not exist.", 404));
+        ClusterStorage.Yarn yarn = TWO_NODES.withTls(new ClusterStorage.Tls("s3://certificates/certs.zip", Map.of(),
+                Map.of()));
+
+        IllegalArgumentException refused = assertThrows(IllegalArgumentException.class, () -> storage.hdfs("j-1",
+                "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn, NOT_STOPPED));
+
+        assertEquals("Could not read the certificates s3://certificates/certs.zip: The specified key does not exist.",
+                refused.getMessage());
+        verify(lifecycle, never()).createAndStart(any());
+        verify(lifecycle, never()).createAndStart(any(), any(Consumer.class));
+    }
+
+    @Test
+    void certificatesTooLargeToBeCertificatesAreNotReadAndTheNodeDoesNotStart() {
+        nodesStart(coreName, taskName);
+        when(s3.headObject("certificates", "certs.zip")).thenReturn(new S3Object("certificates", "certs.zip",
+                EmrTlsCertificates.MAX_BYTES + 1L, "application/zip", "\"etag\""));
+        ClusterStorage.Yarn yarn = TWO_NODES.withTls(new ClusterStorage.Tls("s3://certificates/certs.zip", Map.of(),
+                Map.of()));
+
+        IllegalArgumentException refused = assertThrows(IllegalArgumentException.class, () -> storage.hdfs("j-1",
+                "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn, NOT_STOPPED));
+
+        assertEquals("The certificates s3://certificates/certs.zip are larger than 1048576 bytes",
+                refused.getMessage());
+        verify(s3, never()).getObject(anyString(), anyString());
+        verify(lifecycle, never()).createAndStart(any(), any(Consumer.class));
+    }
+
+    @Test
+    void aNodeWhoseGroupGivesItsMapReduceOtherSettingsThanThePrimaryNodesRunsItsNodeManagerWithThem() {
+        nodesStart(coreName, taskName);
+        ClusterStorage.Yarn yarn = new ClusterStorage.Yarn(4096, 4)
+                .onNodes(List.of(new ClusterStorage.Node("1-1", CORE_HOST, true, null, null, null, null,
+                        Map.of(EmrService.SHUFFLE_SSL, "false"), null, null), TASK_NODE), 1,
+                        "s3://logs/j-1/containers/")
+                .withMapredSite(Map.of(EmrService.SHUFFLE_SSL, "true"));
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn,
+                NOT_STOPPED);
+
+        verify(spec).withEnv("FLOCI_HDFS_MAPRED_SITE",
+                "<property><name>mapreduce.shuffle.ssl.enabled</name><value>false</value></property>");
+        verify(spec, times(2)).withEnv("FLOCI_HDFS_MAPRED_SITE",
+                "<property><name>mapreduce.shuffle.ssl.enabled</name><value>true</value></property>");
+    }
+
+    @Test
+    void aNodeFoundRunningWithItsGroupsHdfsSettingsStays() {
+        nodesStart(coreName, taskName);
+        runningNodes(node(coreName, "running", IMAGE, CORE_HOST, true, EmrClusterStorage.nodeSpec(
+                        OWN_KEY_LENGTH.withHdfsSite(Map.of("dfs.encrypt.data.transfer.cipher.key.bitlength", "128")),
+                        true, null)),
+                node(taskName, "running", IMAGE, TASK_HOST, false, EmrClusterStorage.nodeSpec(OWN_KEY_LENGTH, false,
+                        null)));
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null,
+                () -> OWN_KEY_LENGTH, NOT_STOPPED);
+
+        verify(spec, never()).withName(coreName);
+        verify(spec, never()).withName(taskName);
     }
 
     @Test
@@ -1135,8 +1594,10 @@ class EmrClusterStorageTest {
         assertEquals(new ClusterStorage.OnClusterWork(3, 0.15, Duration.ofSeconds(30)), storage.onClusterWork("j-1"));
         String script = looks.getFirst().get(2);
         assertTrue(script.startsWith("test -f /tmp/floci-hdfs-ready || exit 3; "), script);
-        // Each daemon the node runs, asked where it runs it; one that does not answer fails the look.
-        assertTrue(script.contains("if [ -n \"$FLOCI_YARN_MEMORY_MB\" ]; then yarn=$(curl -sf -m 5 \"http://"), script);
+        // Each daemon the node runs, asked where it runs it, YARN's over HTTPS where it serves it; one that does not
+        // answer fails the look.
+        assertTrue(script.contains("if [ -n \"$FLOCI_YARN_MEMORY_MB\" ]; then yarn=$(curl -sfk -m 5"
+                + " \"http${FLOCI_YARN_HTTPS:+s}://"), script);
         assertTrue(script.contains(":8088/ws/v1/cluster/metrics\") || exit 4; fi"), script);
         assertTrue(script.contains("if [ -z \"$FLOCI_NO_HDFS\" ]; then hdfs=$(curl -sf -m 5 \"http://"), script);
         assertTrue(script.contains(":9870/jmx?qry=Hadoop:service=NameNode,name=FSNamesystem\") || exit 5; fi"),
@@ -1313,11 +1774,14 @@ class EmrClusterStorageTest {
                 + "&startedTimeBegin=1796569200000&startedTimeEnd=1796569499999\""), command);
         assertTrue(command.contains("/ws/v1/cluster/apps?deSelects=resourceRequests"
                 + "&finishedTimeBegin=1796569200000&finishedTimeEnd=1796569499999\""), command);
-        assertTrue(command.contains(":19888/ws/v1/history/mapreduce/jobs"
+        // The JobHistory server's over HTTPS on its HTTPS port where it serves it.
+        assertTrue(command.contains("jobs=$(curl -sfk -m 5 \"http${FLOCI_JOB_HISTORY_HTTPS_PORT:+s}://"), command);
+        assertTrue(command.contains(":${FLOCI_JOB_HISTORY_HTTPS_PORT:-19888}/ws/v1/history/mapreduce/jobs"
                 + "?finishedTimeBegin=1796569200000&finishedTimeEnd=1796569499999\""), command);
         assertTrue(command.contains("name=FSNamesystem\")"), command);
         // Each job's counters until one fails or the read has taken 40 seconds, then a line saying some were missed.
-        assertTrue(command.contains("if [ \"$SECONDS\" -ge 40 ] || ! counters=$(curl -sf -m 5 \"http://"), command);
+        assertTrue(command.contains("if [ \"$SECONDS\" -ge 40 ] || ! counters=$(curl -sfk -m 5"
+                + " \"http${FLOCI_JOB_HISTORY_HTTPS_PORT:+s}://"), command);
         assertTrue(command.contains("/ws/v1/history/mapreduce/jobs/$job/counters\"); then printf 'missed=counters\\n';"
                 + " break; fi; "), command);
     }
@@ -1715,11 +2179,23 @@ class EmrClusterStorageTest {
                 yarn.withHistories(false, true), yarn.withHbase(hbase),
                 yarn.withFlinkHistory(new ClusterStorage.FlinkHistory(8082, Map.of())),
                 yarn.withServerPorts(List.of(8998)), yarn.withCoreSite(Map.of("hadoop.proxyuser.hue.hosts", "*")),
+                yarn.withHdfsSite(Map.of("dfs.encrypt.data.transfer", "true")),
+                yarn.withMapredSite(Map.of(EmrService.SHUFFLE_SSL, "true")),
+                yarn.withTls(new ClusterStorage.Tls("s3://certificates/certs.zip", Map.of(), Map.of())),
                 yarn.withHadoopFolder("/opt/hadoop"), new ClusterStorage.Yarn(8192, 4))) {
             assertNotEquals(primary, EmrClusterStorage.primarySpec(false, null, changed), changed::toString);
         }
         assertNotEquals(primary, EmrClusterStorage.primarySpec(false, METASTORE, yarn));
         assertNotEquals(primary, EmrClusterStorage.primarySpec(false, null, null));
+        // Other certificates, or other properties in the files that name them.
+        ClusterStorage.Tls tls = new ClusterStorage.Tls("s3://certificates/certs.zip", Map.of(), Map.of());
+        for (ClusterStorage.Tls other : List.of(new ClusterStorage.Tls("s3://certificates/other.zip", Map.of(),
+                        Map.of()),
+                new ClusterStorage.Tls(tls.location(), Map.of("ssl.server.exclude.cipher.list", "a"), Map.of()),
+                new ClusterStorage.Tls(tls.location(), Map.of(), Map.of("ssl.client.truststore.type", "pkcs12")))) {
+            assertNotEquals(EmrClusterStorage.nodeSpec(yarn.withTls(tls), true, null),
+                    EmrClusterStorage.nodeSpec(yarn.withTls(other), true, null), other::toString);
+        }
         // A core node runs HBase's region server, a task node none.
         ClusterStorage.Yarn withHbase = yarn.withHbase(hbase);
         assertNotEquals(EmrClusterStorage.nodeSpec(yarn, true, null),
@@ -1746,7 +2222,8 @@ class EmrClusterStorageTest {
         Set<String> resized = Set.of("nodes", "replication", "primaryWorks");
         Set<String> readByNoNode = Set.of("logFolder");
         Set<String> inSpec = Set.of("memoryMb", "vcores", "hadoopFolder", "sparkHistory", "timelineServer", "tezUi",
-                "hbase", "flinkHistory", "sidecars", "coreSite", "serverPorts");
+                "hbase", "flinkHistory", "sidecars", "coreSite", "hdfsSite", "mapredSite", "yarnSite", "tls",
+                "serverPorts", "tezShuffle", "sparkHistoryHttps", "tezUiHttps");
         Set<String> all = new HashSet<>(resized);
         all.addAll(readByNoNode);
         all.addAll(inSpec);
@@ -1755,6 +2232,7 @@ class EmrClusterStorageTest {
                 components(ClusterStorage.Hbase.class));
         assertEquals(Set.of("site", "log4j2"), components(ClusterStorage.Phoenix.class));
         assertEquals(Set.of("webPort", "environment"), components(ClusterStorage.FlinkHistory.class));
+        assertEquals(Set.of("location", "sslServer", "sslClient"), components(ClusterStorage.Tls.class));
         assertEquals(Set.of("role", "settings", "queryEngine", "hdfs"), components(ClusterStorage.HiveMetastore.class));
     }
 
@@ -2030,8 +2508,10 @@ class EmrClusterStorageTest {
         verify(spec).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(String.join(" ",
                 "\"<property><name>dfs.namenode.rpc-bind-host</name><value>$FLOCI_HDFS_BIND</value></property>\"",
                 "\"<property><name>dfs.namenode.http-address</name><value>$FLOCI_HDFS_BIND:9870</value></property>\"",
+                "\"<property><name>dfs.namenode.https-address</name><value>$FLOCI_HDFS_BIND:9871</value></property>\"",
                 "\"<property><name>dfs.datanode.address</name><value>$FLOCI_HDFS_BIND:9866</value></property>\"",
                 "\"<property><name>dfs.datanode.http.address</name><value>$FLOCI_HDFS_BIND:9864</value></property>\"",
+                "\"<property><name>dfs.datanode.https.address</name><value>$FLOCI_HDFS_BIND:9865</value></property>\"",
                 "\"<property><name>dfs.datanode.ipc.address</name>"
                         + "<value>$FLOCI_HDFS_BIND:9867</value></property>\""))));
         assertEquals(List.of(List.of(READY.split(" ")), List.of(READY.split(" "))), looks);
@@ -2160,6 +2640,9 @@ class EmrClusterStorageTest {
         verify(spec).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(String.join(" ",
                 "\"<property><name>yarn.resourcemanager.hostname</name><value>$FLOCI_HDFS_HOST</value></property>\"",
                 "\"<property><name>yarn.resourcemanager.bind-host</name><value>$FLOCI_HDFS_BIND</value></property>\"",
+                // Its HTTPS address, where it serves HTTPS, on its HTTP one's port, as EMR's guide gives it.
+                "\"<property><name>yarn.resourcemanager.webapp.https.address</name>"
+                        + "<value>$FLOCI_HDFS_HOST:8088</value></property>\"",
                 "\"<property><name>yarn.nodemanager.bind-host</name><value>$FLOCI_HDFS_BIND</value></property>\"",
                 "\"<property><name>yarn.nodemanager.resource.memory-mb</name>"
                         + "<value>$FLOCI_YARN_MEMORY_MB</value></property>\"",
@@ -2176,10 +2659,12 @@ class EmrClusterStorageTest {
                 "\"<property><name>mapreduce.jobhistory.address</name><value>$FLOCI_HDFS_HOST:10020</value></property>\"",
                 "\"<property><name>mapreduce.jobhistory.webapp.address</name>"
                         + "<value>$FLOCI_HDFS_HOST:19888</value></property>\"",
+                "\"<property><name>mapreduce.jobhistory.webapp.https.address</name>"
+                        + "<value>$FLOCI_HDFS_HOST:19890</value></property>\"",
                 "\"<property><name>mapreduce.jobhistory.admin.address</name>"
                         + "<value>$FLOCI_HDFS_HOST:10033</value></property>\"",
                 "\"<property><name>mapreduce.jobhistory.bind-host</name><value>$FLOCI_HDFS_BIND</value></property>\"",
-                "'</configuration>' > /tmp/floci-hdfs-conf/mapred-site.xml || exit"))));
+                "\"$FLOCI_HDFS_MAPRED_SITE\" '</configuration>' > /tmp/floci-hdfs-conf/mapred-site.xml || exit"))));
         // Started with the NameNode, as none needs the HDFS to start; ready once the NodeManager has registered and the
         // JobHistory server answers, and the node gone if any daemon exits while starting.
         verify(spec).withEntrypoint(argThat(entrypoint -> Pattern.compile("yarn nodemanager & n=\\$\\(\\(n \\+ 1\\)\\); fi; "
@@ -2188,10 +2673,11 @@ class EmrClusterStorageTest {
                         + "until curl -sf -m 5 \"http://\\$\\(cat /tmp/floci-hdfs-bind\\):9870/jmx")
                         .matcher(entrypoint.get(2)).find()
                 && entrypoint.get(2).contains("if [ -n \"$FLOCI_YARN_MEMORY_MB\" ]; then "
-                        + waitUntil("curl -sf -m 5 http://$(cat /tmp/floci-hdfs-bind):8088/ws/v1/cluster/metrics"
-                                + " | grep -q \"\\\"activeNodes\\\":[1-9]\"")
-                        + waitUntil("curl -sf -m 5 http://$(cat /tmp/floci-hdfs-bind):19888/ws/v1/history/info"
-                                + " | grep -q historyInfo")
+                        + waitUntil("curl -sfk -m 5 http${FLOCI_YARN_HTTPS:+s}://$(cat /tmp/floci-hdfs-bind):8088"
+                                + "/ws/v1/cluster/metrics | grep -q \"\\\"activeNodes\\\":[1-9]\"")
+                        + waitUntil("curl -sfk -m 5 http${FLOCI_JOB_HISTORY_HTTPS_PORT:+s}://"
+                                + "$(cat /tmp/floci-hdfs-bind):${FLOCI_JOB_HISTORY_HTTPS_PORT:-19888}"
+                                + "/ws/v1/history/info | grep -q historyInfo")
                         + "fi; if [ -n \"$FLOCI_SPARK_HISTORY\" ]; then ")
                 && entrypoint.get(2).contains("> /dev/null; do [ \"$(jobs -rp | wc -l)\" = $n ] || exit 1; sleep 0.2;"
                         + " done; fi; if [ -n \"$FLOCI_HBASE\" ]; then ")
@@ -2276,11 +2762,16 @@ class EmrClusterStorageTest {
                             + "<value>$timeline_store</value></property>")
                     && script.contains("<property><name>yarn.timeline-service.http-cross-origin.enabled</name>"
                             + "<value>true</value></property>")
-                    && script.contains(" \"$timeline\" '</configuration>' > /tmp/floci-hdfs-conf/yarn-site.xml")
-                    // The Tez UI's configuration names both by the node's name.
+                    // Its HTTPS address, where it serves HTTPS, on its HTTP one's port.
+                    && script.contains("<property><name>yarn.timeline-service.webapp.https.address</name>"
+                            + "<value>$FLOCI_HDFS_HOST:8188</value></property>")
+                    && script.contains(" \"$timeline\" \"$FLOCI_HDFS_YARN_SITE\" '</configuration>'"
+                            + " > /tmp/floci-hdfs-conf/yarn-site.xml")
+                    // The Tez UI's configuration names both by the node's name, over HTTPS where they serve it.
                     && script.contains("printf '%s\\n' 'ENV = {' '  hosts: {'"
-                            + " \"    timeline: 'http://$FLOCI_HDFS_HOST:8188',\""
-                            + " \"    rm: 'http://$FLOCI_HDFS_HOST:8088',\" '  },' '};' > /etc/tez-ui/conf/configs.js")
+                            + " \"    timeline: 'http${FLOCI_YARN_HTTPS:+s}://$FLOCI_HDFS_HOST:8188',\""
+                            + " \"    rm: 'http${FLOCI_YARN_HTTPS:+s}://$FLOCI_HDFS_HOST:8088',\" '  },' '};'"
+                            + " > /etc/tez-ui/conf/configs.js")
                     // Started before the ResourceManager, which publishes its applications to the timeline server;
                     // the Tez UI's files served where HDFS listens; both waited for before the node is ready.
                     && script.indexOf("yarn timelineserver & n=$((n + 1)); fi; ")
@@ -2291,10 +2782,10 @@ class EmrClusterStorageTest {
                             + " then tez_ui=1; else echo")
                     && script.contains("<property><name>yarn.resourcemanager.system-metrics-publisher.enabled</name>"
                             + "<value>true</value></property>")
-                    && script.indexOf("http://$(cat /tmp/floci-hdfs-bind):8188/ws/v1/timeline")
+                    && script.indexOf("http${FLOCI_YARN_HTTPS:+s}://$(cat /tmp/floci-hdfs-bind):8188/ws/v1/timeline")
                             < script.indexOf("touch /tmp/floci-hdfs-ready")
-                    && script.indexOf("http://$(cat /tmp/floci-hdfs-bind):8080/tez-ui/")
-                            < script.indexOf("touch /tmp/floci-hdfs-ready");
+                    && script.indexOf("curl -sfk -m 5 http${FLOCI_TEZ_UI_HTTPS:+s}://$(cat /tmp/floci-hdfs-bind)"
+                            + ":8080/tez-ui/") < script.indexOf("touch /tmp/floci-hdfs-ready");
         }));
     }
 
@@ -2512,12 +3003,12 @@ class EmrClusterStorageTest {
             String script = entrypoint.get(2);
             int folders = script.indexOf("[ -z \"$FLOCI_YARN_MEMORY_MB\" ] || dirs=\"$dirs /var/log/spark/apps\"; ");
             int made = script.indexOf("hdfs dfs -mkdir -p $dirs || exit 1; ");
-            int launched = script.indexOf("if [ -n \"$FLOCI_SPARK_HISTORY\" ]; then SPARK_LOCAL_IP=$FLOCI_HDFS_BIND"
+            int launched = script.indexOf("; fi; SPARK_LOCAL_IP=$FLOCI_HDFS_BIND"
                     + " SPARK_HISTORY_OPTS=\"-Dspark.history.fs.logDirectory=hdfs://$FLOCI_HDFS_HOST:8020"
                     + "/var/log/spark/apps -Dspark.history.ui.port=18080\" /usr/lib/spark/bin/spark-class"
-                    + " org.apache.spark.deploy.history.HistoryServer & n=$((n + 1)); fi; ");
-            int answered = script.indexOf(
-                    "until curl -sf -m 5 http://$(cat /tmp/floci-hdfs-bind):18080/api/v1/version");
+                    + " org.apache.spark.deploy.history.HistoryServer $history & n=$((n + 1)); fi; ");
+            int answered = script.indexOf("until curl -sfk -m 5 http${FLOCI_SPARK_HISTORY_HTTPS_PORT:+s}://"
+                    + "$(cat /tmp/floci-hdfs-bind):${FLOCI_SPARK_HISTORY_HTTPS_PORT:-18080}/api/v1/version");
             int ready = script.indexOf("touch /tmp/floci-hdfs-ready");
             return folders >= 0 && folders < made && made < launched && launched < answered && answered < ready;
         }));
@@ -2905,9 +3396,10 @@ class EmrClusterStorageTest {
         verify(spec).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).indexOf("hive --service metastore")
                 < entrypoint.get(2).indexOf("until curl -sf -m 5 \"http://$(cat /tmp/floci-hdfs-bind):9870/jmx")));
         // With the Hive image's Hadoop configuration, as Hive steps run, its core-site.xml with the properties the
-        // node's daemons get after the image's, which Hadoop takes its proxy users from; in a folder Derby can write
-        // its log in; its database on the primary node's own volume, its warehouse in the HDFS, ready only once it
-        // listens, and the node gone if it exits while starting.
+        // node's daemons get after the image's, which Hadoop takes its proxy users from, and an hdfs-site.xml with
+        // those the node's daemons get from the cluster's security configuration, where it has any; in a folder Derby
+        // can write its log in; its database on the primary node's own volume, its warehouse in the HDFS, ready only
+        // once it listens, and the node gone if it exits while starting.
         verify(spec).withEntrypoint(argThat(entrypoint -> entrypoint.get(2).contains(String.join("\n",
                 "if [ -n \"$FLOCI_HIVE_METASTORE\" ]; then",
                 "  mkdir -p /tmp/floci-metastore-conf && cp -rL /etc/hadoop/conf.hive/. /tmp/floci-metastore-conf/"
@@ -2916,6 +3408,9 @@ class EmrClusterStorageTest {
                         + " '<xi:include href=\"file:///etc/hadoop/conf.hive/core-site.xml\"/>'"
                         + " \"$FLOCI_HDFS_CORE_SITE\" '</configuration>' > /tmp/floci-metastore-conf/core-site.xml"
                         + " || exit",
+                "  [ -z \"$FLOCI_HDFS_SITE\" ] || printf '%s\\n'"
+                        + " '<configuration xmlns:xi=\"http://www.w3.org/2001/XInclude\">'  \"$FLOCI_HDFS_SITE\""
+                        + " '</configuration>' > /tmp/floci-metastore-conf/hdfs-site.xml || exit",
                 "fi",
                 "exec setpriv "))
                 && entrypoint.get(2).contains(
@@ -3785,8 +4280,8 @@ class EmrClusterStorageTest {
         // Floci's settings, the cluster's HDFS, YARN, Livy, Oozie and HiveServer2 on the primary node, the key and the
         // database on the volume, and S3 through Floci at the address the node reaches it at, with the account's
         // credentials where IAM holds no such role, then the cluster's.
-        verify(hueSpec).withEnv(EmrHue.FLOCI_INI_VARIABLE, EmrHue.flociIni(HOST, true, 8998, 11000, 10000,
-                new EmrHue.S3("us-east-1", "http://floci:4566", ACCOUNT_CREDENTIALS)));
+        verify(hueSpec).withEnv(EmrHue.FLOCI_INI_VARIABLE, EmrHue.flociIni(HOST, true, false, false, false, 8998,
+                11000, 10000, new EmrHue.S3("us-east-1", "http://floci:4566", ACCOUNT_CREDENTIALS)));
         verify(hueSpec).withEnv(EmrHue.CLUSTER_INI_VARIABLE, HUE.clusterIni());
         verify(hueSpec).withLabels(argThat(labels ->
                 EmrHue.COMPONENT.equals(labels.get(ContainerStorageHelper.COMPONENT_LABEL))));
@@ -3987,8 +4482,8 @@ class EmrClusterStorageTest {
 
         storage.hdfs("j-1", "123456789012", "eu-west-1", HOST, IMAGE, "floci-network", null, WITH_HUE, NOT_STOPPED);
 
-        verify(hueSpec).withEnv(EmrHue.FLOCI_INI_VARIABLE, EmrHue.flociIni(HOST, false, 8998, 11000, 10000,
-                new EmrHue.S3("eu-west-1", "http://floci:4566", session)));
+        verify(hueSpec).withEnv(EmrHue.FLOCI_INI_VARIABLE, EmrHue.flociIni(HOST, false, false, false, false, 8998,
+                11000, 10000, new EmrHue.S3("eu-west-1", "http://floci:4566", session)));
         verify(roleCredentials, never()).unregister(anyString(), anyString());
 
         storage.remove("j-1");
@@ -5356,6 +5851,17 @@ class EmrClusterStorageTest {
     private EmrClusterStorage queuingDecommissions(List<Runnable> queued, Duration poll) {
         return new EmrClusterStorage(lifecycle, containerBuilder, awsEnv, roleCredentials, currentContainer, config, s3,
                 Duration.ofSeconds(120), System::nanoTime, queued::add, poll);
+    }
+
+    // The files of a tar archive, by their paths in it.
+    private static Map<String, byte[]> untar(byte[] archive) throws IOException {
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        try (TarArchiveInputStream entries = new TarArchiveInputStream(new ByteArrayInputStream(archive))) {
+            for (TarArchiveEntry entry = entries.getNextEntry(); entry != null; entry = entries.getNextEntry()) {
+                files.put(entry.getName(), entries.readAllBytes());
+            }
+        }
+        return files;
     }
 
     // The files, by their paths in the archive, as Docker archives a folder.

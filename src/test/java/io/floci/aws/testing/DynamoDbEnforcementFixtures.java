@@ -9,11 +9,13 @@ import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.model.S3SseAlgorithm;
 
 import java.net.URI;
+import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static io.floci.aws.testing.EnforcementFixtures.auth;
 import static io.floci.aws.testing.EnforcementFixtures.policyOf;
+import static io.floci.aws.testing.EnforcementFixtures.query;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -33,6 +35,20 @@ public final class DynamoDbEnforcementFixtures {
 
     /** The name of the role DynamoDB creates the first time Contributor Insights is enabled. */
     public static final String CONTRIBUTOR_INSIGHTS_ROLE = "AWSServiceRoleForDynamoDBCloudWatchContributorInsights";
+
+    /** The service principal of the role DynamoDB creates the first time a replica is added in the account. */
+    public static final String REPLICATION = "replication.dynamodb.amazonaws.com";
+
+    /** The name of the role DynamoDB creates the first time a replica is added in the account. */
+    public static final String REPLICATION_ROLE = "AWSServiceRoleForDynamoDBReplication";
+
+    /**
+     * The actions an UpdateTable adding a replica needs on the table in the replica's Region: the one botocore says the
+     * request invokes there and those the global tables security page lists beside it.
+     */
+    public static final List<String> REPLICA_ACTIONS = List.of("dynamodb:CreateTable",
+            "dynamodb:CreateTableReplica", "dynamodb:Query", "dynamodb:Scan", "dynamodb:UpdateItem", "dynamodb:PutItem",
+            "dynamodb:GetItem", "dynamodb:DeleteItem", "dynamodb:BatchWriteItem");
 
     /** A user, and a DynamoDB client signing as it. */
     public record User(String name, DynamoDbClient client) {
@@ -100,6 +116,20 @@ public final class DynamoDbEnforcementFixtures {
         return "{\"Effect\":\"Allow\",\"Action\":\"iam:CreateServiceLinkedRole\",\"Resource\":\""
                 + "arn:aws:iam::*:role/aws-service-role/" + principal + "/" + roleName + "\",\"Condition\":"
                 + "{\"StringLike\":{\"iam:AWSServiceName\":\"" + principal + "\"}}}";
+    }
+
+    /** Deletes the account's service-linked role {@code roleName} where it has one, as the account's root. */
+    public static void removeServiceLinkedRole(URI baseUri, String roleName) {
+        if (roleStatus(baseUri, roleName) == 200) {
+            query(baseUri.getPort(), auth(ACCOUNT_ID, "iam"), "DeleteServiceLinkedRole", "RoleName", roleName)
+                    .statusCode(200);
+        }
+    }
+
+    /** The status of a GetRole of the account's role {@code roleName}: 200 where it has it, 404 where not. */
+    public static int roleStatus(URI baseUri, String roleName) {
+        return query(baseUri.getPort(), auth(ACCOUNT_ID, "iam"), "GetRole", "RoleName", roleName)
+                .extract().statusCode();
     }
 
     /** The ARN of the service-linked role {@code roleName} of {@code principal} in the account. */

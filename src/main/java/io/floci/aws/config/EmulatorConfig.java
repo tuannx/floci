@@ -778,6 +778,7 @@ public interface EmulatorConfig extends FlociCoreConfig {
         ElastiCacheServiceConfig elasticache();
         MemoryDbServiceConfig memorydb();
         RdsServiceConfig rds();
+        PiServiceConfig pi();
         RedshiftServiceConfig redshift();
         RdsDataServiceConfig rdsData();
         DsqlServiceConfig dsql();
@@ -894,6 +895,12 @@ public interface EmulatorConfig extends FlociCoreConfig {
         XrayServiceConfig xray();
         RolesAnywhereServiceConfig rolesanywhere();
         AmplifyServiceConfig amplify();
+
+        AmplifyBackendServiceConfig amplifybackend();
+
+        AmplifyGen3ServiceConfig amplifygen3();
+
+        AmplifyUiBuilderServiceConfig amplifyuibuilder();
         CognitoIdentityServiceConfig cognitoidentity();
         GlobalAcceleratorServiceConfig globalaccelerator();
         DataSyncServiceConfig datasync();
@@ -996,6 +1003,27 @@ public interface EmulatorConfig extends FlociCoreConfig {
     interface XrayServiceConfig {
         @WithDefault("true")
         boolean enabled();
+    }
+
+    interface AmplifyBackendServiceConfig {
+        @WithDefault("true")
+        boolean enabled();
+    }
+
+    interface AmplifyGen3ServiceConfig {
+        @WithDefault("true")
+        boolean enabled();
+    }
+
+    interface AmplifyUiBuilderServiceConfig {
+        @WithDefault("true")
+        boolean enabled();
+
+        Optional<String> dockerNetwork();
+
+        /** The image the jobs of StartCodegenJob run in, which needs Node.js and npm. */
+        @WithDefault("node:22-alpine")
+        String codegenImage();
     }
 
     interface AmplifyServiceConfig {
@@ -1499,6 +1527,23 @@ public interface EmulatorConfig extends FlociCoreConfig {
     interface S3VectorsServiceConfig {
         @WithDefault("true")
         boolean enabled();
+
+        /**
+         * Delivers server access logs for the vector buckets whose {@code PutVectorBucketLogging} configuration enables
+         * them, as objects in the target bucket. When off, the configuration is stored and returned but nothing is
+         * delivered.
+         * Env: FLOCI_SERVICES_S3VECTORS_SERVER_ACCESS_LOGS_ENABLED
+         */
+        @WithDefault("true")
+        boolean serverAccessLogsEnabled();
+
+        /**
+         * How often pending server access log records are delivered. S3 Vectors delivers most of them within a few
+         * hours, on a best-effort basis; the default here is that of S3's own server access logs.
+         * Env: FLOCI_SERVICES_S3VECTORS_SERVER_ACCESS_LOGS_FLUSH_INTERVAL_SECONDS
+         */
+        @WithDefault("60")
+        int serverAccessLogsFlushIntervalSeconds();
     }
 
     interface S3TablesServiceConfig {
@@ -1972,6 +2017,17 @@ public interface EmulatorConfig extends FlociCoreConfig {
         @WithDefault("native")
         String backend();
 
+        /**
+         * How the native backend keeps the items of its tables: {@code v1} as objects in maps, {@code v2} as bytes in
+         * blocks of memory. Both answer the same, and each opens what the other saved.
+         * Env: FLOCI_SERVICES_DYNAMODB_NATIVE_ENGINE.
+         */
+        @WithDefault("v1")
+        NativeEngine nativeEngine();
+
+        /** The engines {@link #nativeEngine()} accepts. */
+        enum NativeEngine { V1, V2 }
+
         /** The DynamoDB Local base URL, required when backend is local. Env: FLOCI_SERVICES_DYNAMODB_LOCAL_ENDPOINT. */
         Optional<String> localEndpoint();
 
@@ -2313,6 +2369,11 @@ public interface EmulatorConfig extends FlociCoreConfig {
 
         @WithDefault("false")
         boolean spectrumLakeFormationEnforcement();
+    }
+
+    interface PiServiceConfig {
+        @WithDefault("true")
+        boolean enabled();
     }
 
     interface RdsServiceConfig {
