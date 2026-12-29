@@ -22,6 +22,7 @@ import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
@@ -51,15 +52,41 @@ final class EmrTlsCertificates {
     /** The folder of a node's key stores, which holds the ssl-server.xml and ssl-client.xml naming them too. */
     static final String FOLDER = EmrServerlessSparkRunner.SECURITY_CONF;
     static final String KEY_STORE = FOLDER + "/keystore.jks";
+    /**
+     * A copy of the key store, with its password, which a cluster's Hive metastore serves TLS with from emr-7.3.0
+     * (EmrService#HIVE_METASTORE_SSL) and its clients trust, as Java trusts the certificate of a key entry: the file
+     * the Release Guide has Spark trust on emr-7.3.0, "spark.hadoop.hive.metastore.truststore.path":
+     * "/usr/share/aws/emr/security/conf/keystore-thrift.jks", with no password ("Amazon EMR 7.3.0 release notes",
+     * known issues).
+     */
+    static final String THRIFT_KEY_STORE = FOLDER + "/keystore-thrift.jks";
     static final String TRUST_STORE = FOLDER + "/truststore.jks";
     static final String SSL_SERVER = FOLDER + "/ssl-server.xml";
     static final String SSL_CLIENT = FOLDER + "/ssl-client.xml";
+    /**
+     * A shell function, {@code ssl_server <key>}, that prints the value of the property {@code ssl.server.<key>} of the
+     * ssl-server.xml in a node's Hadoop configuration, where a run has it ({@link #writeOnRun}), its name and value on
+     * lines of their own, as {@link #siteFile} writes them, read with the Release Guide's commands for a HiveServer2
+     * client on the primary node: "TRUSTSTORE_PATH=$(sed -n '/ssl.server.truststore.location/,+2p'
+     * /etc/hadoop/conf/ssl-server.xml | awk -F "[><]" '/value/{print $3}')" ("In-transit encryption in HiveServer2").
+     */
+    static final String SSL_SERVER_READER = """
+            ssl_server() {
+              sed -n "/ssl.server.$1/,+2p" %s | awk -F "[><]" '/value/{print $3}'
+            }
+            """.formatted(EmrServerlessSparkRunner.HADOOP_CONF + "/ssl-server.xml");
     /**
      * The Spark properties a node's Spark History Server serves TLS with where it does (EmrService#SPARK_HISTORY_SSL):
      * Spark's {@code historyServer} settings of the key stores its ssl-server.xml names. They hold the stores'
      * passwords, as ssl-server.xml does, and are read as it is, by the node's daemons, which run as hadoop.
      */
     static final String SPARK_HISTORY = FOLDER + "/spark-history-ssl.conf";
+    /**
+     * The Hive properties a cluster's Hive serves and reaches TLS with where it does ({@link #hive}), which the
+     * hive-site.xml of a Hive on the cluster includes ({@link EmrServerlessSparkRunner}). It holds the stores'
+     * passwords, as ssl-server.xml does.
+     */
+    static final String HIVE = EmrServerlessSparkRunner.HIVE_SSL_SITE;
     /**
      * The folder where a node keeps the zip file's own PEM files, which AWS's error for a private key it cannot read
      * names (KEY_NOT_READ), for a server of the node's that reads PEM files, as Floci's Tez UI does. The key is
@@ -97,10 +124,12 @@ final class EmrTlsCertificates {
 
     /**
      * A node's key stores, made from the certificates, the trust store null where there is none, the properties of the
-     * ssl-server.xml and ssl-client.xml that name them, and the zip file's privateKey.pem and certificateChain.pem.
+     * ssl-server.xml and ssl-client.xml that name them, the zip file's privateKey.pem and certificateChain.pem, the
+     * password of the key store and its key, and that of the trust store, null with it, which the cluster's
+     * {@code hadoop-ssl-server} and {@code hadoop-ssl-client} may not name.
      */
     record Stores(byte[] keyStore, byte[] trustStore, Map<String, String> sslServer, Map<String, String> sslClient,
-                  String privateKey, String certificateChain) {
+                  String privateKey, String certificateChain, String keyPassword, String trustPassword) {
     }
 
     /**
@@ -156,7 +185,8 @@ final class EmrTlsCertificates {
         server.putAll(sslServer);
         client.putAll(sslClient);
         return new Stores(keyStore, trustStore, Collections.unmodifiableMap(server),
-                Collections.unmodifiableMap(client), files.get(PRIVATE_KEY), files.get(CERTIFICATE_CHAIN));
+                Collections.unmodifiableMap(client), files.get(PRIVATE_KEY), files.get(CERTIFICATE_CHAIN), keyPassword,
+                trustPassword);
     }
 
     /**
@@ -198,30 +228,37 @@ final class EmrTlsCertificates {
         write(stores, out, true);
     }
 
+    /**
+     * Writes the zip file's own PEM files of {@code stores} to {@code out} as a tar archive extracted at the root of
+     * the container of a server beside a node, in PEM_FOLDER, the key root's alone, as the server reads them on EMR's
+     * node ({@link ClusterStorage.Sidecar#certificates}).
+     */
+    static void writePem(Stores stores, OutputStream out) throws IOException {
+        try (TarArchiveOutputStream tar = RetryingTarCopier.newTarStream(out)) {
+            putFolders(tar, pemFolders());
+            putPem(tar, stores);
+        }
+    }
+
+    /**
+     * Writes the key store and trust store of {@code stores} to {@code out} as a tar archive extracted at the root of a
+     * query engine's container, in FOLDER, as EMR's engine reads them on the node it runs on.
+     */
+    static void writeOnEngine(Stores stores, OutputStream out) throws IOException {
+        try (TarArchiveOutputStream tar = RetryingTarCopier.newTarStream(out)) {
+            putStores(tar, stores, List.of(), List.of(KEY_STORE));
+        }
+    }
+
     private static void write(Stores stores, OutputStream out, boolean onRun) throws IOException {
         try (TarArchiveOutputStream tar = RetryingTarCopier.newTarStream(out)) {
-            String folder = FOLDER.substring(1);
-            String pemFolder = PEM_FOLDER.substring(1);
-            for (String made : List.of(folder.substring(0, folder.lastIndexOf('/')), folder,
-                    pemFolder.substring(0, pemFolder.indexOf('/')), pemFolder.substring(0, pemFolder.lastIndexOf('/')),
-                    pemFolder)) {
-                TarArchiveEntry entry = new TarArchiveEntry(made + "/", TarArchiveEntry.LF_DIR);
-                entry.setMode(0755);
-                tar.putArchiveEntry(entry);
-                tar.closeArchiveEntry();
-            }
-            RetryingTarCopier.putEntry(tar, KEY_STORE.substring(1), stores.keyStore(), 0644);
-            if (stores.trustStore() != null) {
-                RetryingTarCopier.putEntry(tar, TRUST_STORE.substring(1), stores.trustStore(), 0644);
-            }
+            putStores(tar, stores, pemFolders(), List.of(KEY_STORE, THRIFT_KEY_STORE));
             RetryingTarCopier.putEntry(tar, SSL_SERVER.substring(1), siteFile(stores.sslServer()), 0644);
             RetryingTarCopier.putEntry(tar, SSL_CLIENT.substring(1), siteFile(stores.sslClient()), 0644);
             RetryingTarCopier.putEntry(tar, SPARK_HISTORY.substring(1),
                     propertiesFile(sparkHistory(stores.sslServer())), 0644);
-            RetryingTarCopier.putEntry(tar, PEM_PRIVATE_KEY.substring(1),
-                    stores.privateKey().getBytes(StandardCharsets.UTF_8), 0600);
-            RetryingTarCopier.putEntry(tar, PEM_CERTIFICATE_CHAIN.substring(1),
-                    stores.certificateChain().getBytes(StandardCharsets.UTF_8), 0644);
+            RetryingTarCopier.putEntry(tar, HIVE.substring(1), siteFile(hive(stores)), 0644);
+            putPem(tar, stores);
             if (onRun) {
                 String conf = EmrServerlessSparkRunner.HADOOP_CONF.substring(1);
                 RetryingTarCopier.putEntry(tar, conf + SSL_SERVER.substring(FOLDER.length()),
@@ -230,6 +267,46 @@ final class EmrTlsCertificates {
                         siteFile(stores.sslClient()), 0644);
             }
         }
+    }
+
+    // Puts FOLDER, then the other folders, the key store of stores at each of keyStores, and its trust store, in tar.
+    private static void putStores(TarArchiveOutputStream tar, Stores stores, List<String> folders,
+                                  List<String> keyStores) throws IOException {
+        String folder = FOLDER.substring(1);
+        List<String> made = new ArrayList<>(List.of(folder.substring(0, folder.lastIndexOf('/')), folder));
+        made.addAll(folders);
+        putFolders(tar, made);
+        for (String keyStore : keyStores) {
+            RetryingTarCopier.putEntry(tar, keyStore.substring(1), stores.keyStore(), 0644);
+        }
+        if (stores.trustStore() != null) {
+            RetryingTarCopier.putEntry(tar, TRUST_STORE.substring(1), stores.trustStore(), 0644);
+        }
+    }
+
+    // PEM_FOLDER and the folders above it, as a tar archive names them.
+    private static List<String> pemFolders() {
+        String pemFolder = PEM_FOLDER.substring(1);
+        return List.of(pemFolder.substring(0, pemFolder.indexOf('/')),
+                pemFolder.substring(0, pemFolder.lastIndexOf('/')), pemFolder);
+    }
+
+    // Puts folders, each a tar archive's name of one, in tar.
+    private static void putFolders(TarArchiveOutputStream tar, List<String> folders) throws IOException {
+        for (String name : folders) {
+            TarArchiveEntry entry = new TarArchiveEntry(name + "/", TarArchiveEntry.LF_DIR);
+            entry.setMode(0755);
+            tar.putArchiveEntry(entry);
+            tar.closeArchiveEntry();
+        }
+    }
+
+    // Puts the zip file's own PEM files of stores in PEM_FOLDER, the key root's alone, in tar.
+    private static void putPem(TarArchiveOutputStream tar, Stores stores) throws IOException {
+        RetryingTarCopier.putEntry(tar, PEM_PRIVATE_KEY.substring(1),
+                stores.privateKey().getBytes(StandardCharsets.UTF_8), 0600);
+        RetryingTarCopier.putEntry(tar, PEM_CERTIFICATE_CHAIN.substring(1),
+                stores.certificateChain().getBytes(StandardCharsets.UTF_8), 0644);
     }
 
     /**
@@ -244,6 +321,31 @@ final class EmrTlsCertificates {
                 settings.put(setting, sslServer.get(property));
             }
         });
+        return settings;
+    }
+
+    /**
+     * The TLS settings of a cluster's Hive on a node with {@code stores}, each used only where its hive-site turns that
+     * TLS on: HiveServer2's key store, the one its ssl-server.xml names, and its password, for its Thrift service and
+     * its web interface; its metastore's, {@link #THRIFT_KEY_STORE}; and the trust store of the metastore's clients,
+     * the same file, with the password the Hive client needs to open it. Hive opens a store and its key with the one
+     * password, as Floci's are made.
+     */
+    static Map<String, String> hive(Stores stores) {
+        Map<String, String> sslServer = stores.sslServer();
+        Map<String, String> settings = new LinkedHashMap<>();
+        for (String prefix : List.of("hive.server2.", "hive.server2.webui.")) {
+            if (sslServer.containsKey("ssl.server.keystore.location")) {
+                settings.put(prefix + "keystore.path", sslServer.get("ssl.server.keystore.location"));
+            }
+            if (sslServer.containsKey("ssl.server.keystore.password")) {
+                settings.put(prefix + "keystore.password", sslServer.get("ssl.server.keystore.password"));
+            }
+        }
+        for (String store : List.of("hive.metastore.keystore.", "hive.metastore.truststore.")) {
+            settings.put(store + "path", THRIFT_KEY_STORE);
+            settings.put(store + "password", stores.keyPassword());
+        }
         return settings;
     }
 

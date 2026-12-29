@@ -18,10 +18,12 @@ import io.floci.aws.services.ec2.Ec2InstanceTypeCatalog;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.Ec2StoredResourceArns;
 import io.floci.aws.services.ec2.model.Image;
+import io.floci.aws.services.ec2.model.KeyPair;
 import io.floci.aws.services.ec2.model.LaunchTemplateData;
 import io.floci.aws.services.ec2.model.NetworkInterface;
 import io.floci.aws.services.ec2.model.Placement;
 import io.floci.aws.services.ec2.model.Tag;
+import io.floci.aws.services.ec2.model.TransitGatewayVpcAttachment;
 import io.floci.aws.services.ec2.model.Volume;
 import io.floci.aws.services.ec2.model.VpcPeeringConnection;
 import io.floci.aws.services.ec2.model.VpcPeeringConnectionVpcInfo;
@@ -413,6 +415,74 @@ class IamConditionContextResolverTest {
     }
 
     /**
+     * The Service Authorization Reference gives {@code eks:kubeApiServerConfig}, {@code eks:kubeControllerManagerConfig}
+     * and {@code eks:kubeSchedulerConfig} as "whether the kube-api-server configuration is present in the create /
+     * update cluster request" and the like: each is true where the request has the configuration of the key's name,
+     * and absent where it has none, or a null one.
+     */
+    @Test
+    void eksClusterRequestIsCheckedWithTheControlPlaneConfigurationsItCarries() {
+        ContainerRequestContext request = mock(ContainerRequestContext.class);
+        when(request.getProperty("floci.bufferedJsonBody")).thenReturn(json("""
+                {"name":"prod","kubeApiServerConfig":{"eventTtl":"10m"},"kubeControllerManagerConfig":null}"""));
+        for (String action : List.of("eks:CreateCluster", "eks:UpdateClusterConfig")) {
+            Map<String, List<String>> context = resolver.resolve("eks", action, request);
+            assertEquals(List.of("true"), context.get("eks:kubeApiServerConfig"), action);
+            assertFalse(context.containsKey("eks:kubeControllerManagerConfig"), String.valueOf(context));
+            assertFalse(context.containsKey("eks:kubeSchedulerConfig"), String.valueOf(context));
+        }
+        when(request.getProperty("floci.bufferedJsonBody")).thenReturn(json("""
+                {"name":"prod",\
+                "kubeSchedulerConfig":{"nodeResourcesFit":{"scoringStrategy":{"type":"LeastAllocated"}}}}"""));
+        for (String action : List.of("eks:CreateCluster", "eks:UpdateClusterConfig")) {
+            assertEquals(Map.of("eks:kubeSchedulerConfig", List.of("true")), resolver.resolve("eks", action, request),
+                    action);
+        }
+    }
+
+    /**
+     * ECS's keys whose members its documentation names: {@code ecs:enable-execute-command}, the ECS Exec page's
+     * {@code --enable-execute-command} flag, as a string; {@code ecs:enable-ecs-managed-tags}, the
+     * {@code enableECSManagedTags} the Service Authorization Reference's row names; and
+     * {@code ecs:fargate-ephemeral-storage-kms-key}, the {@code fargateEphemeralStorageKmsKeyId} the page on Fargate
+     * ephemeral storage names. A request carrying none of them, or a null one, gives none, but for a launch leaving
+     * out ECS Exec, which has it off: botocore models RunTask's {@code enableExecuteCommand} as a boolean that is not
+     * boxed, and UpdateService's as one that is, which keeps the service's value.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void ecsRequestIsCheckedWithTheMembersItsDocumentationNames() {
+        // ECS's cluster key is looked up among the stored resources, of which there are none here.
+        Instance<StoredResourceArns> stored = mock(Instance.class);
+        when(stored.iterator()).thenAnswer(invocation -> List.<StoredResourceArns>of().iterator());
+        IamConditionContextResolver resolver = new IamConditionContextResolver(mock(Instance.class),
+                mock(Instance.class), mock(Instance.class), mock(Instance.class), mock(Instance.class), spellings(),
+                stored, mock(Instance.class), requestContext, new RegionResolver("us-east-1", "123456789012"), config,
+                null, serviceCatalog, Clock.systemUTC());
+        ContainerRequestContext request = mock(ContainerRequestContext.class);
+        when(request.getProperty("floci.bufferedJsonBody")).thenReturn(json("""
+                {"cluster":"prod","taskDefinition":"web","enableExecuteCommand":true,"enableECSManagedTags":false}"""));
+        Map<String, List<String>> task = resolver.resolve("ecs", "ecs:RunTask", request);
+        assertEquals(List.of("true"), task.get("ecs:enable-execute-command"));
+        Map<String, List<String>> service = resolver.resolve("ecs", "ecs:CreateService", request);
+        assertEquals(List.of("true"), service.get("ecs:enable-execute-command"));
+        assertEquals(List.of("false"), service.get("ecs:enable-ecs-managed-tags"));
+        when(request.getProperty("floci.bufferedJsonBody")).thenReturn(json("""
+                {"clusterName":"prod","configuration":{"managedStorageConfiguration":\
+                {"fargateEphemeralStorageKmsKeyId":"a1b2c3d4-5678-90ab-cdef-EXAMPLE11111"}}}"""));
+        assertEquals(Map.of("ecs:fargate-ephemeral-storage-kms-key", List.of("a1b2c3d4-5678-90ab-cdef-EXAMPLE11111")),
+                resolver.resolve("ecs", "ecs:CreateCluster", request));
+        when(request.getProperty("floci.bufferedJsonBody")).thenReturn(json("""
+                {"clusterName":"prod","configuration":{"managedStorageConfiguration":\
+                {"fargateEphemeralStorageKmsKeyId":null}},"enableExecuteCommand":null}"""));
+        assertNull(resolver.resolve("ecs", "ecs:CreateCluster", request));
+        assertEquals(Map.of("ecs:enable-execute-command", List.of("false")),
+                resolver.resolve("ecs", "ecs:RunTask", request));
+        Map<String, List<String>> kept = resolver.resolve("ecs", "ecs:UpdateService", request);
+        assertTrue(kept == null || !kept.containsKey("ecs:enable-execute-command"), String.valueOf(kept));
+    }
+
+    /**
      * The keys of an attestation document hold what the service's own reader gives of it, asked once for all of them;
      * one it refuses gives none.
      */
@@ -603,6 +673,31 @@ class IamConditionContextResolverTest {
                         "payment-cryptography:ImportKeyMaterial", List.of("DiffieHellmanTr31KeyBlock"),
                         "payment-cryptography:PrivateKeyIdentifier", List.of("alias/ecdh")),
                 resolver.resolve("payment-cryptography", "payment-cryptography:ImportKey", request));
+    }
+
+    /**
+     * Payment Cryptography's ExportDukptInitialKey, "whether the request is to export a DUKPT initial key", is true on
+     * an export carrying the ExportDukptInitialKey of its ExportAttributes, as the user guide's sample of exporting one
+     * does, and holds nothing on an export carrying other attributes, or none.
+     */
+    @Test
+    void paymentCryptographyExportIsOfADukptInitialKeyWhereItCarriesTheAttributesOfOne() {
+        ContainerRequestContext request = mock(ContainerRequestContext.class);
+        when(request.getProperty("floci.bufferedJsonBody")).thenReturn(json("""
+                {"ExportKeyIdentifier":"alias/bdk",\
+                "KeyMaterial":{"Tr31KeyBlock":{"WrappingKeyIdentifier":"alias/kek"}},\
+                "ExportAttributes":{"ExportDukptInitialKey":{"KeySerialNumber":"12345678901234560001"}}}"""));
+        assertEquals(List.of("true"), resolver.resolve("payment-cryptography", "payment-cryptography:ExportKey",
+                request).get("payment-cryptography:ExportDukptInitialKey"));
+        for (String attributes : List.of(",\"ExportAttributes\":{\"KeyCheckValueAlgorithm\":\"ANSI_X9_24\"}", "")) {
+            when(request.getProperty("floci.bufferedJsonBody")).thenReturn(json("""
+                    {"ExportKeyIdentifier":"alias/data",\
+                    "KeyMaterial":{"Tr31KeyBlock":{"WrappingKeyIdentifier":"alias/kek"}}%s}""".formatted(attributes)));
+            Map<String, List<String>> context = resolver.resolve("payment-cryptography",
+                    "payment-cryptography:ExportKey", request);
+            assertFalse(context.containsKey("payment-cryptography:ExportDukptInitialKey"), String.valueOf(context));
+            assertEquals(List.of("alias/kek"), context.get("payment-cryptography:WrappingKeyIdentifier"));
+        }
     }
 
     /**
@@ -2555,6 +2650,51 @@ class IamConditionContextResolverTest {
         assertEquals(List.of("false"), fromOwn.get("ec2:Public"));
     }
 
+    /** A transit gateway attachment's {@code ec2:transitGatewayAttachmentId} is the id EC2 holds it under. */
+    @Test
+    void aTransitGatewayAttachmentsIdKeyIsItsAttachmentId() {
+        TransitGatewayVpcAttachment attachment = new TransitGatewayVpcAttachment();
+        attachment.setTransitGatewayAttachmentId("tgw-attach-0123456789abcdef0");
+        String id = attachment.getTransitGatewayAttachmentId();
+        when(ec2Service.heldResources("us-east-1", "transit-gateway-attachment", List.of(id)))
+                .thenReturn(Map.of(id, attachment));
+
+        Map<String, List<String>> context = ec2ResourceContext(resolver, "ec2", "ec2:AcceptTransitGatewayVpcAttachment",
+                "arn:aws:ec2:us-east-1:123456789012:transit-gateway-attachment/" + id,
+                "us-east-1", "123456789012", Map.of());
+
+        assertEquals(List.of(id), context.get("ec2:transitGatewayAttachmentId"));
+    }
+
+    /** A key pair's {@code ec2:KeyPairName} is the name EC2 holds it under. */
+    @Test
+    void aKeyPairsNameKeyIsItsKeyName() {
+        KeyPair keyPair = new KeyPair();
+        keyPair.setKeyName("held-key");
+        keyPair.setKeyPairId("key-0123456789abcdef0");
+        when(ec2Service.heldResources("us-east-1", "key-pair", List.of("held-key")))
+                .thenReturn(Map.of("held-key", keyPair));
+
+        Map<String, List<String>> context = ec2ResourceContext(resolver, "ec2", "ec2:RunInstances",
+                "arn:aws:ec2:us-east-1:123456789012:key-pair/held-key", "us-east-1", "123456789012", Map.of());
+
+        assertEquals(List.of("held-key"), context.get("ec2:KeyPairName"));
+    }
+
+    /** An image's {@code ec2:ImageType} is the type DescribeImages reports for it, {@code machine}. */
+    @Test
+    void anImagesTypeKeyIsTheTypeDescribeImagesReports() {
+        Image image = new Image();
+        image.setImageId("ami-own");
+        when(ec2Service.heldResources("us-east-1", "image", List.of("ami-own")))
+                .thenReturn(Map.of("ami-own", image));
+
+        Map<String, List<String>> context = ec2ResourceContext(resolver, "ec2", "ec2:RunInstances",
+                "arn:aws:ec2:us-east-1::image/ami-own", "us-east-1", "123456789012", Map.of());
+
+        assertEquals(List.of("machine"), context.get("ec2:ImageType"));
+    }
+
     @Test
     void ec2MainPortForeignArnCannotRetainCallerResourceTags() {
         Map<String, List<String>> context = ec2ResourceContext(resolver, "ec2", "ec2:ModifyVpcEndpoint",
@@ -2595,6 +2735,22 @@ class IamConditionContextResolverTest {
         }
         assertEquals(List.of(prefix + "-west"), stored.resourceTags(
                 "arn:aws:ec2:eu-west-1:" + targetAccount + ":vpc-endpoint/vpce-0123456789").get("aws:ResourceTag/Team"));
+    }
+
+    @Test
+    void anInstancesTagsAreReadUnderTheKeysOfTheActionsService() {
+        AccountAwareStorageBackend<List<Tag>> tags = AccountAwareStorageBackend.inMemory("123456789012");
+        tags.putForAccount("123456789012", "us-east-1::i-0123456789abcdef0", List.of(new Tag("Finance", "WebServer")));
+        IamConditionContextResolver stored = resolverWithStoredEc2Tags(tags);
+        String instance = "arn:aws:ec2:us-east-1:123456789012:instance/i-0123456789abcdef0";
+        for (String action : List.of("ssm:SendCommand", "ssm:StartSession")) {
+            assertEquals(Map.of("aws:ResourceTag/Finance", List.of("WebServer"),
+                    "ssm:resourceTag/Finance", List.of("WebServer")), stored.resourceTags(action, instance), action);
+        }
+        for (String action : List.of("ec2:StopInstances", "ec2-instance-connect:SendSSHPublicKey")) {
+            assertEquals(Map.of("aws:ResourceTag/Finance", List.of("WebServer"),
+                    "ec2:ResourceTag/Finance", List.of("WebServer")), stored.resourceTags(action, instance), action);
+        }
     }
 
     @Test
@@ -3699,7 +3855,9 @@ class IamConditionContextResolverTest {
                 resolver.resolveRemainingTargets("ec2", "ec2:CreateTags", containerRequest);
 
         assertEquals(1, remaining.size());
-        assertEquals(Map.of("aws:ResourceTag/Owner", List.of("bob")), remaining.get(0));
+        // A VPC's id, whose prefix botocore gives, names the VPC, which takes its type's ec2:ResourceTag too.
+        assertEquals(Map.of("aws:ResourceTag/Owner", List.of("bob"), "ec2:ResourceTag/Owner", List.of("bob")),
+                remaining.get(0));
         Map<String, List<String>> checked = withTableTags("ec2:CreateTags", containerRequest, remaining.get(0))
                 .getFirst();
         assertEquals(List.of("prod"), checked.get("aws:RequestTag/Env"));
@@ -3780,6 +3938,37 @@ class IamConditionContextResolverTest {
         assertEquals(List.of("eu-west-2"), conditions.get("aws:RequestedRegion"));
         assertEquals(List.of("false"), conditions.get("aws:PrincipalIsAWSService"));
         assertFalse(conditions.containsKey("s3:ResourceAccount"));
+    }
+
+    @Test
+    void anEc2ActionCarriesTheRegionItIsCalledInUnderTheKeyItsGuideEquatesWithTheGlobalOne() {
+        // "All Amazon EC2 actions support the aws:RequestedRegion and ec2:Region condition keys."
+        String instance = "arn:aws:ec2:eu-central-1:000000000000:instance/i-1";
+        Map<String, List<String>> frankfurt = IamConditionContextResolver.withGlobalContext(
+                null, instance, "eu-central-1", "000000000000", "000000000000", "ec2:TerminateInstances");
+        Map<String, List<String>> london = IamConditionContextResolver.withGlobalContext(
+                null, instance, "eu-west-2", "000000000000", "000000000000", "ec2:TerminateInstances");
+
+        assertEquals(List.of("eu-central-1"), frankfurt.get("ec2:Region"));
+        assertEquals(List.of("eu-west-2"), london.get("ec2:Region"));
+        // The guide's example, with ec2:Region in place of aws:RequestedRegion.
+        String policy = """
+                {"Version":"2012-10-17","Statement":[
+                 {"Effect":"Allow","Action":"ec2:*","Resource":"*"},
+                 {"Effect":"Deny","Action":"ec2:*","Resource":"*",
+                  "Condition":{"StringNotEquals":{"ec2:Region":"eu-central-1"}}}]}""";
+        assertEquals(Decision.ALLOW, evaluator.simulateCustomPolicy(List.of(policy), "ec2:TerminateInstances",
+                instance, frankfurt));
+        assertEquals(Decision.DENY, evaluator.simulateCustomPolicy(List.of(policy), "ec2:TerminateInstances",
+                instance, london));
+        // An action of another service does not take it, nor does a context built for no action or no Region.
+        String function = "arn:aws:lambda:eu-west-2:000000000000:function:f";
+        assertFalse(IamConditionContextResolver.withGlobalContext(null, function, "eu-west-2", "000000000000",
+                "000000000000", "lambda:InvokeFunction").containsKey("ec2:Region"));
+        assertFalse(IamConditionContextResolver.withGlobalContext(null, instance, "eu-west-2", "000000000000",
+                "000000000000").containsKey("ec2:Region"));
+        assertFalse(IamConditionContextResolver.withGlobalContext(null, instance, null, "000000000000",
+                "000000000000", "ec2:TerminateInstances").containsKey("ec2:Region"));
     }
 
     @Test

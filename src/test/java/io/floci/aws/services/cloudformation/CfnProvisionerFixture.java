@@ -6,7 +6,11 @@ import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.docker.ContainerReachableEndpoint;
 import io.floci.aws.services.acm.AcmService;
 import io.floci.aws.services.amplifygen3.AmplifyGen3Service;
+import io.floci.aws.services.amplifygen3.Gen3Domains;
+import io.floci.aws.services.amplifygen3.Gen3Integrations;
+import io.floci.aws.services.amplifygen3.Gen3NetworkConnectors;
 import io.floci.aws.services.amplifyuibuilder.AmplifyUiBuilderService;
+import io.floci.aws.services.apigateway.ApiGatewayClientCertificateService;
 import io.floci.aws.services.apigateway.ApiGatewayService;
 import io.floci.aws.services.apigatewayv2.ApiGatewayV2Service;
 import io.floci.aws.services.appconfig.AppConfigService;
@@ -21,9 +25,13 @@ import io.floci.aws.services.bedrockagentcorecontrol.BedrockAgentCoreControlServ
 import io.floci.aws.services.bedrockagentcorecontrol.BedrockAgentCoreMemoryService;
 import io.floci.aws.services.cloudformation.provisioners.AcmCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.AmplifyGen3CfnProvisioner;
+import io.floci.aws.services.cloudformation.provisioners.AmplifyGen3ConnectCfnProvisioner;
+import io.floci.aws.services.cloudformation.provisioners.AmplifyGen3DomainCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.AmplifyUiBuilderCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.ApiGatewayAccountCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.ApiGatewayApiKeyCfnProvisioner;
+import io.floci.aws.services.cloudformation.provisioners.ApiGatewayClientCertificateCfnProvisioner;
+import io.floci.aws.services.cloudformation.provisioners.ApiGatewayDocumentationCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.ApiGatewayDomainCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.ApiGatewayGatewayResponseCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.ApiGatewayRestApiCfnProvisioner;
@@ -126,6 +134,7 @@ import io.floci.aws.services.cloudformation.provisioners.PipesCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.RdsCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.RedshiftClusterCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.RedshiftEventSubscriptionCfnProvisioner;
+import io.floci.aws.services.cloudformation.provisioners.RedshiftIntegrationCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.RedshiftScheduledActionCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.RedshiftServerlessCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.Route53CfnProvisioner;
@@ -207,6 +216,7 @@ import io.floci.aws.services.observabilityadmin.ObservabilityAdminService;
 import io.floci.aws.services.organizations.OrganizationsService;
 import io.floci.aws.services.pipes.PipesService;
 import io.floci.aws.services.rds.RdsService;
+import io.floci.aws.services.redshift.RedshiftDynamoDbZeroEtlConsumer;
 import io.floci.aws.services.redshift.RedshiftScheduledActionService;
 import io.floci.aws.services.redshift.RedshiftService;
 import io.floci.aws.services.redshiftserverless.RedshiftServerlessService;
@@ -355,6 +365,9 @@ final class CfnProvisionerFixture {
         private ElastiCacheMemcachedService elastiCacheMemcachedService;
         private ElastiCacheServerlessService elastiCacheServerlessService;
         private AmplifyGen3Service amplifyGen3Service;
+        private Gen3Domains gen3Domains;
+        private Gen3NetworkConnectors gen3NetworkConnectors;
+        private Gen3Integrations gen3Integrations;
         private AmplifyUiBuilderService amplifyUiBuilderService;
         private MwaaService mwaaService;
         private RedshiftService redshiftService;
@@ -534,6 +547,9 @@ final class CfnProvisionerFixture {
             if (apiGatewayService != null) {
                 discovered.add(new ApiGatewayAccountCfnProvisioner(apiGatewayService));
                 discovered.add(new ApiGatewayApiKeyCfnProvisioner(apiGatewayService));
+                discovered.add(new ApiGatewayClientCertificateCfnProvisioner(apiGatewayService,
+                        Mockito.mock(ApiGatewayClientCertificateService.class)));
+                discovered.add(new ApiGatewayDocumentationCfnProvisioner(apiGatewayService));
                 discovered.add(new ApiGatewayUsagePlanCfnProvisioner(apiGatewayService));
                 discovered.add(new ApiGatewayDomainCfnProvisioner(apiGatewayService));
                 discovered.add(new ApiGatewayV2DomainCfnProvisioner(apiGatewayService));
@@ -679,6 +695,13 @@ final class CfnProvisionerFixture {
             if (amplifyGen3Service != null && config != null) {
                 discovered.add(new AmplifyGen3CfnProvisioner(amplifyGen3Service, config));
             }
+            if (gen3NetworkConnectors != null) {
+                discovered.add(new AmplifyGen3ConnectCfnProvisioner(amplifyGen3Service, gen3NetworkConnectors,
+                        gen3Integrations, config));
+            }
+            if (gen3Domains != null) {
+                discovered.add(new AmplifyGen3DomainCfnProvisioner(gen3Domains, amplifyGen3Service, config));
+            }
             if (amplifyUiBuilderService != null && config != null) {
                 discovered.add(new AmplifyUiBuilderCfnProvisioner(amplifyUiBuilderService, config));
             }
@@ -688,6 +711,8 @@ final class CfnProvisionerFixture {
             if (redshiftService != null) {
                 discovered.add(new RedshiftClusterCfnProvisioner(redshiftService));
                 discovered.add(new RedshiftEventSubscriptionCfnProvisioner(redshiftService));
+                discovered.add(new RedshiftIntegrationCfnProvisioner(redshiftService,
+                        Mockito.mock(RedshiftDynamoDbZeroEtlConsumer.class)));
             }
             if (redshiftScheduledActionService != null) {
                 discovered.add(new RedshiftScheduledActionCfnProvisioner(redshiftScheduledActionService));
@@ -1116,6 +1141,21 @@ final class CfnProvisionerFixture {
 
         public Builder amplifyGen3Service(AmplifyGen3Service s) {
             this.amplifyGen3Service = s;
+            return this;
+        }
+
+        public Builder gen3NetworkConnectors(Gen3NetworkConnectors s) {
+            this.gen3NetworkConnectors = s;
+            return this;
+        }
+
+        public Builder gen3Integrations(Gen3Integrations s) {
+            this.gen3Integrations = s;
+            return this;
+        }
+
+        public Builder gen3Domains(Gen3Domains s) {
+            this.gen3Domains = s;
             return this;
         }
 

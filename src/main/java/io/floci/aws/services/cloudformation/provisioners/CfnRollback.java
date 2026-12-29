@@ -118,12 +118,19 @@ public final class CfnRollback {
     public static final String SNS_PRIOR_INLINE_SUBSCRIPTIONS_ATTR = "__FlociSnsPriorInlineSubscriptions";
 
     /**
-     * What an SNS topic adoption or in-place key update changed: the topic ARN and region, the
-     * attributes it wrote with their prior values (null when absent) and the ARNs of the inline
-     * subscriptions it created, so a failed stack update can put the topic back. Written and spent
-     * by {@code SnsCfnProvisioner}.
+     * What an SNS topic adoption or in-place update changed: the topic ARN and region, the
+     * attributes it wrote with their prior values (null when absent), the ARNs of the inline
+     * subscriptions it created and the protocol and endpoint of those it removed, so a failed
+     * stack update can put the topic back. Written and spent by {@code SnsCfnProvisioner}.
      */
     public static final String SNS_ADOPTED_TOPIC_UPDATE_SNAPSHOT_ATTR = "__FlociSnsAdoptedTopicUpdateSnapshot";
+
+    /**
+     * The attributes an in-place update of an SNS subscription wrote, with the values they had
+     * before, so a failed stack update can put them back. Written and spent by
+     * {@code SnsCfnProvisioner}.
+     */
+    public static final String SNS_SUBSCRIPTION_UPDATE_SNAPSHOT_ATTR = "__FlociSnsSubscriptionUpdateSnapshot";
 
     /**
      * Holds the targets an EventBridge rule carried before the update in flight reconciled them,
@@ -266,6 +273,14 @@ public final class CfnRollback {
      * it back. Written and spent by {@code AmplifyGen3CfnProvisioner}.
      */
     public static final String AMPLIFY_GEN3_UPDATE_SNAPSHOT_ATTR = "__FlociAmplifyGen3UpdateSnapshot";
+
+    /**
+     * Holds what an API Gateway client certificate, documentation part or documentation version carried before an
+     * in-place update changed it, so a failed stack update can put it back. Written by
+     * {@code ApiGatewayDocumentationCfnProvisioner} and {@code ApiGatewayClientCertificateCfnProvisioner} before their
+     * first mutating call and spent by their {@code rollbackUpdate}.
+     */
+    public static final String APIGW_DESCRIPTIVE_UPDATE_SNAPSHOT_ATTR = "__FlociApiGatewayDescriptiveUpdateSnapshot";
 
     public static final String STACK_SET_UPDATE_SNAPSHOT_ATTR = "__FlociStackSetUpdateSnapshot";
 

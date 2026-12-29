@@ -31,7 +31,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -42,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -101,7 +101,7 @@ class AmplifyBuilderTest {
     @Test
     void onlyTheFilesThePatternsNameAreTaken() throws IOException {
         Path site = Files.createDirectories(folder.resolve("site"));
-        AmplifyBuilder.extract(tar("output/index.html", "output/css/a.css", "output/notes.txt"), site,
+        BuildContainers.extract(tar("output/index.html", "output/css/a.css", "output/notes.txt"), site,
                 AmplifyBuilder.deployed(List.of("**/*.css", "index.html")), false);
 
         assertTrue(Files.exists(site.resolve("index.html")));
@@ -117,7 +117,7 @@ class AmplifyBuilderTest {
     void fileOutsideTheSiteIsRefused() throws IOException {
         Path site = Files.createDirectories(folder.resolve("site"));
         try (TarArchiveInputStream entries = tar("output/../../escaped.txt")) {
-            assertThrows(IOException.class, () -> AmplifyBuilder.extract(entries, site, path -> true, false));
+            assertThrows(IOException.class, () -> BuildContainers.extract(entries, site, path -> true, false));
         }
         assertFalse(Files.exists(folder.resolve("escaped.txt")));
     }
@@ -141,7 +141,7 @@ class AmplifyBuilderTest {
     @Test
     void discardedPathsPutEveryFileAtTheRoot() throws IOException {
         Path site = Files.createDirectories(folder.resolve("site"));
-        AmplifyBuilder.extract(tar("output/index.html", "output/css/a.css", "output/old/a.css"), site, path -> true,
+        BuildContainers.extract(tar("output/index.html", "output/css/a.css", "output/old/a.css"), site, path -> true,
                 true);
 
         assertEquals("output/old/a.css", Files.readString(site.resolve("a.css")));
@@ -225,20 +225,19 @@ class AmplifyBuilderTest {
         server.start();
         try {
             String repository = "http://127.0.0.1:" + server.getAddress().getPort() + "/site.git";
-            Map<String, String> variables = new HashMap<>(Map.of("GIT_TERMINAL_PROMPT", "0", "FLOCI_REPOSITORY",
-                    repository, "FLOCI_BRANCH", "main", "FLOCI_COMMIT", ""));
+            Map<String, String> variables = RepositoryClone.variables(repository, "main", null);
             Path clone = folder.resolve("clone");
-            bash(128, AmplifyBuilder.cloneScript(clone.toString()), variables);
+            bash(128, RepositoryClone.script(clone.toString()), variables);
 
-            variables.putAll(AmplifyBuilder.login(repository, "secret"));
-            String log = bash(0, AmplifyBuilder.cloneScript(clone.toString()), variables);
-            assertTrue(Files.readString(clone.resolve("commit")).endsWith("First\n"));
+            variables.putAll(RepositoryClone.login(repository, "secret"));
+            String log = bash(0, RepositoryClone.script(clone.toString()), variables);
+            assertTrue(Files.readString(clone.resolve("commit")).endsWith("\nt\nFirst\n"));
             assertFalse((log + Files.readString(clone.resolve("source/.git/config"))
                     + Files.readString(clone.resolve("askpass"))).contains("secret"));
 
             FileTrees.delete(clone.resolve("source"));
             variables.put("FLOCI_HOST", "other.example.com");
-            bash(128, AmplifyBuilder.cloneScript(clone.toString()), variables);
+            bash(128, RepositoryClone.script(clone.toString()), variables);
         } finally {
             server.stop(0);
         }
@@ -246,12 +245,38 @@ class AmplifyBuilderTest {
     }
 
     @Test
+    void aPullRequestIsClonedAtItsCommit() throws Exception {
+        String git = "git -C site -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false ";
+        bash(0, "git init --quiet --initial-branch=main site\n"
+                + git + "commit --quiet --allow-empty --message=First\n"
+                + "git -C site checkout --quiet --detach\n"
+                + git + "commit --quiet --allow-empty --message=Accepted\n"
+                + "git -C site rev-parse HEAD > accepted\n"
+                + git + "commit --quiet --allow-empty --message=Later\n"
+                + "git -C site update-ref refs/pull/7/head HEAD\n"
+                + "git -C site checkout --quiet main\n", Map.of());
+        String accepted = Files.readString(folder.resolve("accepted")).strip();
+        String repository = folder.resolve("site").toString();
+
+        Path clone = folder.resolve("clone");
+        bash(0, RepositoryClone.script(clone.toString()),
+                RepositoryClone.variables(repository, "dev", "refs/pull/7/head", accepted));
+        assertTrue(Files.readString(clone.resolve("commit")).startsWith(accepted + "\n"));
+        assertTrue(Files.readString(clone.resolve("commit")).endsWith("\nAccepted\n"));
+
+        FileTrees.delete(clone.resolve("source"));
+        String log = bash(1, RepositoryClone.script(clone.toString()),
+                RepositoryClone.variables(repository, "dev", "refs/pull/7/head", "a".repeat(40)));
+        assertTrue(log.contains("has no commit"), log);
+    }
+
+    @Test
     void onlyARepositoryAtAnHttpUrlGetsTheToken() {
         assertEquals(Map.of("FLOCI_HOST", "gitlab.com", "FLOCI_USER", "oauth2", "FLOCI_TOKEN", "t"),
-                AmplifyBuilder.login("https://user@gitlab.com/a/b", "t"));
-        assertEquals(Map.of(), AmplifyBuilder.login("git@github.com:a/b.git", "t"));
-        assertEquals(Map.of(), AmplifyBuilder.login("ssh://git@github.com/a/b.git", "t"));
-        assertEquals(Map.of(), AmplifyBuilder.login("http+other://github.com/a/b.git", "t"));
+                RepositoryClone.login("https://user@gitlab.com/a/b", "t"));
+        assertEquals(Map.of(), RepositoryClone.login("git@github.com:a/b.git", "t"));
+        assertEquals(Map.of(), RepositoryClone.login("ssh://git@github.com/a/b.git", "t"));
+        assertEquals(Map.of(), RepositoryClone.login("http+other://github.com/a/b.git", "t"));
     }
 
     @Test
@@ -267,8 +292,10 @@ class AmplifyBuilderTest {
     }
 
     private static AmplifyBuilder builder(ContainerLifecycleManager containers) {
-        return new AmplifyBuilder(mock(DockerClient.class), mock(DockerClient.class), mock(ContainerBuilder.class),
-                containers, mock(EmulatorConfig.class));
+        DockerClient docker = mock(DockerClient.class);
+        EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        return new AmplifyBuilder(new BuildContainers(docker, docker, mock(ContainerBuilder.class), containers, config),
+                docker, config);
     }
 
     private static Job job() {

@@ -3,12 +3,12 @@ package io.floci.aws.services.cloudformation;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
-import io.floci.aws.core.common.AwsPartitions;
 import io.floci.aws.core.common.AwsRegions;
 import io.floci.aws.core.common.Digests;
 import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestScopes;
+import io.floci.aws.core.common.S3Uri;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.resource.ExplorerResource;
@@ -30,6 +30,7 @@ import io.floci.aws.services.cloudformation.provisioners.ProvisionContext;
 import io.floci.aws.services.cloudformation.provisioners.ReplacementCleanup;
 import io.floci.aws.services.cloudformation.provisioners.UpdateCleanupResult;
 import io.floci.aws.services.cloudformation.provisioners.WaitConditionCfnProvisioner;
+import io.floci.aws.services.s3.S3HttpUrl;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
 import io.floci.aws.services.ssm.SsmService;
@@ -69,7 +70,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -277,15 +277,22 @@ public class CloudFormationService implements ResourceProvider {
 
     @PostConstruct
     void loadPersistedState() {
-        for (var entry : stackBackend.scanAllAccountEntries(k -> true)) {
+        for (AccountAwareStorageBackend.AccountEntry<String> entry : exportBackend.scanAllAccountEntries(k -> true)) {
+            exports.put(accountExportKey(entry.accountId(), entry.key()), entry.value());
+        }
+        for (AccountAwareStorageBackend.AccountEntry<Stack> entry : stackBackend.scanAllAccountEntries(k -> true)) {
             Stack stack = entry.value();
             if (stack.getAccountId() == null) {
                 stack.setAccountId(entry.accountId());
             }
             stacks.put(stackKey(stack.getAccountId(), stack.getStackName(), stack.getRegion()), stack);
-        }
-        for (var entry : exportBackend.scanAllAccountEntries(k -> true)) {
-            exports.put(accountExportKey(entry.accountId(), entry.key()), entry.value());
+            if ("UPDATE_ROLLBACK_FAILED".equals(stack.getStatus())
+                    || "UPDATE_ROLLBACK_IN_PROGRESS".equals(stack.getStatus())) {
+                // A failed export write can leave the index behind the stack that ListExports serves.
+                // Imports must read the same values until ContinueUpdateRollback repairs the index.
+                stack.exportsSnapshot().forEach((name, value) ->
+                        exports.put(accountExportKey(stack.getAccountId(), exportKey(stack.getRegion(), name)), value));
+            }
         }
         if (!stacks.isEmpty() || !exports.isEmpty()) {
             LOG.infov("Loaded {0} CloudFormation stack(s) and {1} export(s) from storage",
@@ -1033,7 +1040,8 @@ public class CloudFormationService implements ResourceProvider {
                     stack.getStackName(), stack.getStackId());
             if (samTransformProcessor.hasSamTransform(template)) {
                 return samTransformProcessor.expandSamTemplate(template,
-                        samTransformParameters(template, parameters, region));
+                        samTransformParameters(template, parameters, region),
+                        regionResolver.partitionForRegion(region));
             }
             return template;
         } catch (AwsException e) {
@@ -1208,7 +1216,8 @@ public class CloudFormationService implements ResourceProvider {
         }
         JsonNode expanded;
         try {
-            expanded = samTransformProcessor.expandSamTemplate(template, samTransformParameters(template, parameters, region));
+            expanded = samTransformProcessor.expandSamTemplate(template,
+                    samTransformParameters(template, parameters, region), regionResolver.partitionForRegion(region));
         } catch (AwsException e) {
             return new SamPreflight("Transform AWS::Serverless-2016-10-31 failed with: Invalid Serverless "
                     + "Application Specification document. Number of errors found: 1. "
@@ -1278,7 +1287,8 @@ public class CloudFormationService implements ResourceProvider {
                 // executeTemplate); comparing the change set's raw SAM source against it would
                 // report every SAM-generated resource as Add/Remove even on a no-op update.
                 newTemplate = samTransformProcessor.expandSamTemplate(newTemplate,
-                        samTransformParameters(newTemplate, cs.getParameters(), region));
+                        samTransformParameters(newTemplate, cs.getParameters(), region),
+                        regionResolver.partitionForRegion(region));
             }
             JsonNode newResources = newTemplate.path("Resources");
             boolean createType = "CREATE".equalsIgnoreCase(cs.getChangeSetType())
@@ -3170,13 +3180,22 @@ public class CloudFormationService implements ResourceProvider {
 
     // ── Private ───────────────────────────────────────────────────────────────
 
-    private void removeStackExports(Stack stack, String region) {
-        String accountId = ownerAccount(stack);
-        for (String exportName : stack.exportsSnapshot().keySet()) {
-            String logicalKey = exportKey(region, exportName);
-            exports.remove(accountExportKey(accountId, logicalKey));
-            exportBackend.deleteForAccount(accountId, logicalKey);
+    private static Set<String> obsoleteExportNames(Set<String> former, Set<String> retained) {
+        Set<String> obsolete = new LinkedHashSet<>(former);
+        obsolete.removeAll(retained);
+        return obsolete;
+    }
+
+    private void removeExports(String accountId, String region, Set<String> names) {
+        for (String name : names) {
+            removeExport(accountId, region, name);
         }
+    }
+
+    private void removeExport(String accountId, String region, String exportName) {
+        String logicalKey = exportKey(region, exportName);
+        exports.remove(accountExportKey(accountId, logicalKey));
+        exportBackend.deleteForAccount(accountId, logicalKey);
     }
 
     private String exportKey(String region, String exportName) {
@@ -3436,7 +3455,8 @@ public class CloudFormationService implements ResourceProvider {
             boolean hasSamTransform = samTransformProcessor.hasSamTransform(template);
             if (hasSamTransform) {
                 LOG.infov("Applying SAM transform for stack {0}", stack.getStackName());
-                template = samTransformProcessor.expandSamTemplate(template, samTransformParameters(template, params, region));
+                template = samTransformProcessor.expandSamTemplate(template,
+                        samTransformParameters(template, params, region), regionResolver.partitionForRegion(region));
             }
 
             // Persist the merged/expanded tree, not the raw submitted body, whenever either
@@ -3878,19 +3898,18 @@ public class CloudFormationService implements ResourceProvider {
                 }
             });
 
-            removeStackExports(stack, region);
             stack.replaceOutputs(newOutputs);
             stack.replaceExports(newExports);
             stack.replaceOutputExportNames(newOutputExportNames);
             recordDynamicReferenceDigests(stack, template, region);
             newExports.forEach((exportName, value) -> {
-                String logicalKey = region + ":" + exportName;
-                String exportKey = accountExportKey(accountId, logicalKey);
-                exports.put(exportKey, value);
+                String logicalKey = exportKey(region, exportName);
+                exports.put(accountExportKey(accountId, logicalKey), value);
                 exportBackend.putForAccount(accountId, logicalKey, value);
                 LOG.infov("Registered export {0} = {1} from stack {2}",
                         exportName, value, stack.getStackName());
             });
+            removeExports(accountId, region, obsoleteExportNames(oldExports.keySet(), newExports.keySet()));
 
             if (isCreate) {
                 stack.replaceTags(operationTags);
@@ -5028,27 +5047,25 @@ public class CloudFormationService implements ResourceProvider {
     private void restoreOutputAndExportState(
             Stack stack, String region, StackUpdateSnapshot previousState) {
         RuntimeException storageFailure = null;
-        for (String exportName : stack.exportsSnapshot().keySet()) {
-            String logicalKey = exportKey(region, exportName);
-            String key = accountExportKey(ownerAccount(stack), logicalKey);
-            exports.remove(key);
-            try {
-                exportBackend.deleteForAccount(ownerAccount(stack), logicalKey);
-            } catch (RuntimeException e) {
-                storageFailure = appendFailure(storageFailure, e);
-            }
-        }
-
+        String accountId = ownerAccount(stack);
+        Set<String> attemptedExports = stack.exportsSnapshot().keySet();
         stack.replaceOutputs(previousState.outputs());
         stack.replaceExports(previousState.exports());
         stack.replaceOutputExportNames(previousState.outputExportNames());
 
         for (Map.Entry<String, String> entry : previousState.exports().entrySet()) {
             String logicalKey = exportKey(region, entry.getKey());
-            String key = accountExportKey(ownerAccount(stack), logicalKey);
+            String key = accountExportKey(accountId, logicalKey);
             exports.put(key, entry.getValue());
             try {
-                exportBackend.putForAccount(ownerAccount(stack), logicalKey, entry.getValue());
+                exportBackend.putForAccount(accountId, logicalKey, entry.getValue());
+            } catch (RuntimeException e) {
+                storageFailure = appendFailure(storageFailure, e);
+            }
+        }
+        for (String exportName : obsoleteExportNames(attemptedExports, previousState.exports().keySet())) {
+            try {
+                removeExport(accountId, region, exportName);
             } catch (RuntimeException e) {
                 storageFailure = appendFailure(storageFailure, e);
             }
@@ -5892,7 +5909,7 @@ public class CloudFormationService implements ResourceProvider {
             stack.setStatus("DELETE_COMPLETE");
             addEvent(stack, stack.getStackName(), stack.getStackId(),
                     STACK_TYPE, "DELETE_COMPLETE", null);
-            removeStackExports(stack, region);
+            removeExports(ownerAccount(stack), region, stack.exportsSnapshot().keySet());
             // Retained before it leaves the live map, never after: the other order leaves a window
             // in which the stack is in neither, and a ListStacks landing there loses it entirely.
             // Overlapping instead is harmless, since both maps hold this same Stack and listStacks
@@ -6278,14 +6295,14 @@ public class CloudFormationService implements ResourceProvider {
             throw new AwsException("ValidationError", "The location for an Amazon S3 bucket must start with https://",
                     400);
         }
-        S3TemplateRef ref;
+        S3Uri ref;
         try {
             // The raw authority, not the host: Java reads no host from a name with an underscore, such as a
             // docker-compose service, and such a URL is read path-style.
             if (URI.create(url).getRawAuthority() == null) {
                 throw new IllegalArgumentException("no host");
             }
-            ref = parseTemplateUrl(url, config.hostname().orElse(EmbeddedDnsServer.DEFAULT_SUFFIX));
+            ref = S3HttpUrl.parse(url, config.hostname().orElse(EmbeddedDnsServer.DEFAULT_SUFFIX));
         } catch (IllegalArgumentException malformed) {
             throw new AwsException("ValidationError", "TemplateURL must be a supported URL.", 400);
         }
@@ -6318,120 +6335,6 @@ public class CloudFormationService implements ResourceProvider {
             throw new RuntimeException("Failed to fetch CloudFormation template from " + source + ": "
                     + e.getMessage(), e);
         }
-    }
-
-    /** The bucket and key a {@code TemplateURL} addresses. */
-    record S3TemplateRef(String bucket, String key) {}
-
-    /**
-     * Splits a {@code TemplateURL} into the bucket and key it addresses. Three forms:
-     * <pre>
-     *   Virtual-hosted AWS:   https://bucket.s3[.region].amazonaws.com/key
-     *   Virtual-hosted local: http://bucket.localhost:4566/key  (or configured/default hostname)
-     *   Path-style (both):    https://s3[.region].amazonaws.com/bucket/key
-     *                         http://host:port/bucket/key
-     * </pre>
-     *
-     * <p>The oldest condition matched host.endsWith(".amazonaws.com") for virtual-hosted, which
-     * incorrectly caught path-style AWS URLs like s3.us-east-1.amazonaws.com and extracted
-     * "s3" as the bucket name. Virtual-hosted URLs always have a bucket label before ".s3.".
-     * The local hostnames kept that same misreading for longer, because ending with the
-     * configured suffix was on its own enough to call a host virtual-hosted: see
-     * {@link #isS3ServiceEndpointHost}, which now rules the service endpoint out first.
-     *
-     * @param hostnameSuffix the configured {@code floci.hostname}, or the default DNS suffix
-     */
-    static S3TemplateRef parseTemplateUrl(String url, String hostnameSuffix) {
-        URI uri = URI.create(url);
-        String host = uri.getHost();
-        String path = uri.getRawPath();
-
-        boolean isVirtualHosted = host != null
-                && !isS3ServiceEndpointHost(host, hostnameSuffix)
-                && (host.contains(".s3.")
-                    || hasBucketPrefixForSuffix(host, hostnameSuffix)
-                    || host.endsWith(".localhost"));
-
-        if (isVirtualHosted) {
-            return new S3TemplateRef(host.split("\\.")[0],
-                    path.startsWith("/") ? path.substring(1) : path);
-        }
-        // Path-style: /bucket/key
-        String rawPath = path.startsWith("/") ? path.substring(1) : path;
-        int slash = rawPath.indexOf('/');
-        return new S3TemplateRef(slash > 0 ? rawPath.substring(0, slash) : rawPath,
-                slash > 0 ? rawPath.substring(slash + 1) : "");
-    }
-
-    /**
-     * Whether the host is the S3 <em>service</em> endpoint rather than a bucket-qualified one:
-     * {@code s3.<suffix>} and the regional {@code s3.<region>.<suffix>}, for a local hostname as
-     * much as for any partition's DNS suffix ({@code amazonaws.com}, {@code amazonaws.com.cn}, ...).
-     * A URL against the service endpoint is path-style, so its bucket is the first path segment.
-     *
-     * <p>The first label alone does not decide it, because a bucket may legally be named
-     * {@code s3}: that makes {@code s3.s3.us-east-1.amazonaws.com} and {@code s3.s3.<suffix>}
-     * virtual-hosted URLs for that bucket. What separates the two is what follows the first
-     * label, so this strips an optional region label and requires the remainder to be an
-     * endpoint suffix.
-     *
-     * <p>{@code S3VirtualHostFilter.extractBucket} draws the same line for the request path, in
-     * more detail than a TemplateURL needs.
-     */
-    private static boolean isS3ServiceEndpointHost(String host, String hostnameSuffix) {
-        String normalizedHost = host.toLowerCase(Locale.ROOT);
-        if (normalizedHost.equals("s3")) {
-            return true;
-        }
-        int firstDot = normalizedHost.indexOf('.');
-        if (firstDot <= 0 || !isS3ServiceLabel(normalizedHost.substring(0, firstDot))) {
-            return false;
-        }
-        String remainder = stripLeadingLabel(normalizedHost.substring(firstDot + 1), "dualstack");
-        int dot = remainder.indexOf('.');
-        if (dot > 0 && AwsRegions.isRegionId(remainder.substring(0, dot))) {
-            remainder = remainder.substring(dot + 1);
-        }
-        return isEndpointSuffix(remainder, hostnameSuffix);
-    }
-
-    /**
-     * The first label of an S3 service endpoint, in the forms
-     * {@code S3VirtualHostFilter} recognizes: {@code s3}, {@code s3-fips},
-     * {@code s3-accelerate}, {@code s3-website} and {@code s3-website-<region>}, and the
-     * legacy {@code s3-<region>}.
-     */
-    private static boolean isS3ServiceLabel(String label) {
-        if (label.equals("s3") || label.equals("s3-fips")
-                || label.equals("s3-accelerate") || label.equals("s3-website")) {
-            return true;
-        }
-        if (label.startsWith("s3-website-")) {
-            return AwsRegions.isRegionId(label.substring("s3-website-".length()));
-        }
-        return label.startsWith("s3-") && AwsRegions.isRegionId(label.substring("s3-".length()));
-    }
-
-    private static String stripLeadingLabel(String host, String label) {
-        return host.startsWith(label + ".") ? host.substring(label.length() + 1) : host;
-    }
-
-    private static boolean isEndpointSuffix(String candidate, String hostnameSuffix) {
-        if (AwsPartitions.isDnsSuffix(candidate) || candidate.equals("localhost")) {
-            return true;
-        }
-        return hostnameSuffix != null && !hostnameSuffix.isBlank()
-                && candidate.equals(hostnameSuffix.toLowerCase(Locale.ROOT));
-    }
-
-    private static boolean hasBucketPrefixForSuffix(String host, String suffix) {
-        if (host == null || suffix == null || suffix.isBlank()) {
-            return false;
-        }
-        String normalizedHost = host.toLowerCase(Locale.ROOT);
-        String normalizedSuffix = suffix.toLowerCase(Locale.ROOT);
-        return normalizedHost.length() > normalizedSuffix.length() + 1
-                && normalizedHost.endsWith("." + normalizedSuffix);
     }
 
     private static final Set<String> ROLLBACK_STARTS = Set.of("ROLLBACK_IN_PROGRESS", "UPDATE_ROLLBACK_IN_PROGRESS");

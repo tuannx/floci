@@ -16,8 +16,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.LongFunction;
 
@@ -48,12 +50,14 @@ class S3SelectStreamingTest {
         service = new S3SelectService(JacksonConfig.jsonMapper(), duck);
     }
 
-    @Test
-    void aCsvSelectStopsReadingAnEndlessObjectAtItsLimit() {
-        InputStream body = endless(i -> i == 0 ? "name,age\n" : "name" + i + "," + i + "\n");
+    @ParameterizedTest
+    @ValueSource(strings = {",", "\t"})
+    void aCsvSelectStopsReadingAnEndlessObjectAtItsLimit(String delimiter) {
+        InputStream body = endless(i -> i == 0 ? "name" + delimiter + "age\n" : "name" + i + delimiter + i + "\n");
 
         List<Message> events = assertTimeoutPreemptively(Duration.ofSeconds(30),
-                () -> select(body, "SELECT name FROM S3Object WHERE age > 5 LIMIT 3", CSV_USE, CSV_OUT));
+                () -> select(body, "SELECT name FROM S3Object WHERE age > 5 LIMIT 3", csvInput("USE", delimiter),
+                        CSV_OUT));
 
         assertEquals("name6\nname7\nname8\n", records(events));
     }
@@ -117,6 +121,82 @@ class S3SelectStreamingTest {
 
         assertEquals(expected, records(select(bytes(csv), expression, CSV_USE, output)));
         assertEquals(expected, records(select(bytes(json), expression, JSON_IN, output)));
+    }
+
+    /**
+     * A tab separated object with a comma and a tab inside its values, an empty last column and a record of empty
+     * fields only, written with another delimiter than it is read with.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = {
+        "USE | SELECT * FROM S3Object | ~a,b;c\td\ne;\n;\n~",
+        "USE | SELECT s.two FROM S3Object s WHERE s.one = 'a,b' | ~c\td\n~",
+        "IGNORE | SELECT _2, _1 FROM S3Object | ~c\td;a,b\n;e\n;\n~",
+        "NONE | SELECT * FROM S3Object | ~one;two\na,b;c\td\ne;\n;\n~"
+    })
+    void anObjectIsReadWithTheInputsFieldDelimiter(String fileHeaderInfo, String expression, String expected)
+            throws IOException {
+        String object = "one\ttwo\na,b\t\"c\td\"\ne\t\n\t\n";
+        String output = "<CSV><FieldDelimiter>;</FieldDelimiter></CSV>";
+
+        for (String lines : List.of(object, object.replace("\n", "\r\n"))) {
+            assertEquals(expected, records(select(bytes(lines), expression, csvInput(fileHeaderInfo, "\t"), output)));
+        }
+    }
+
+    /** Each object is of two gzip members or bzip2 streams, the second starting inside a record. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = {
+        "<CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV> | ~name,city\nA,x\nB~ | ~,y\n~",
+        "<CSV><FileHeaderInfo>IGNORE</FileHeaderInfo></CSV> | ~name,city\nA,x\nB~ | ~,y\n~",
+        "<JSON><Type>LINES</Type></JSON> | ~{\"name\":\"A\",\"city\":\"x\"}\n{\"name\":~ | ~\"B\",\"city\":\"y\"}\n~",
+        "<JSON><Type>DOCUMENT</Type></JSON> | ~[{\"name\":\"A\",\"city\":\"x\"},\n{\"name\":~ | ~\"B\",\"city\":\"y\"}]~"
+    })
+    void aCompressedObjectIsReadAsItsUncompressedRecords(String format, String first, String second)
+            throws IOException {
+        for (String compressionType : List.of("NONE", "GZIP", "BZIP2")) {
+            byte[] object = S3SelectRequests.compress(compressionType, first, second);
+
+            List<Message> events = select(object, "SELECT * FROM S3Object",
+                    S3SelectRequests.compressed(compressionType, format), CSV_OUT);
+
+            assertEquals("A,x\nB,y\n", records(events), compressionType);
+            assertEquals(object.length, stat(events, "BytesScanned"), compressionType);
+            assertEquals(first.length() + second.length(), stat(events, "BytesProcessed"), compressionType);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"GZIP, <CSV/>", "GZIP, <JSON/>", "BZIP2, <CSV/>", "BZIP2, <JSON/>"})
+    void aCompressedObjectCutShortEndsTheStreamWithTruncatedInput(String compressionType, String format)
+            throws IOException {
+        byte[] whole = S3SelectRequests.compress(compressionType, "[1,2]\n");
+        byte[] cut = Arrays.copyOf(whole, whole.length - 5);
+
+        List<Message> events = select(cut, "SELECT COUNT(*) FROM S3Object",
+                S3SelectRequests.compressed(compressionType, format), CSV_OUT);
+
+        assertErrorAfter("", "TruncatedInput", "Object decompression failed. Check that the object is properly "
+                + "compressed using the format specified in the request.", events);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"GZIP", "BZIP2"})
+    void aFailureToReadACompressedObjectIsNotADecompressionError(String compressionType) throws IOException {
+        byte[] object = S3SelectRequests.compress(compressionType, "a,b\n");
+        IOException failure = new IOException("disk");
+        InputStream body = new SequenceInputStream(new ByteArrayInputStream(object, 0, object.length - 5),
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw failure;
+                    }
+                });
+
+        IOException thrown = assertThrows(IOException.class, () -> select(body, "SELECT * FROM S3Object",
+                S3SelectRequests.compressed(compressionType, CSV_NONE), CSV_OUT));
+
+        assertSame(failure, thrown);
     }
 
     @Test
@@ -320,6 +400,11 @@ class S3SelectStreamingTest {
         assertOverMaxRecordSizeAfter("", events);
     }
 
+    private static String csvInput(String fileHeaderInfo, String fieldDelimiter) {
+        return "<CSV><FileHeaderInfo>" + fileHeaderInfo + "</FileHeaderInfo><FieldDelimiter>" + fieldDelimiter
+                + "</FieldDelimiter></CSV>";
+    }
+
     private List<Message> select(byte[] object, String expression, String input, String output) throws IOException {
         return select(new ByteArrayInputStream(object), object.length, expression, input, output);
     }
@@ -342,11 +427,15 @@ class S3SelectStreamingTest {
     }
 
     private static void assertOverMaxRecordSizeAfter(String records, List<Message> events) {
+        assertErrorAfter(records, "OverMaxRecordSize", "The length of a record in the input or result is greater than "
+                + "the maxCharsPerRecord limit of 1 MB.", events);
+    }
+
+    private static void assertErrorAfter(String records, String code, String message, List<Message> events) {
         Message last = events.get(events.size() - 1);
         assertEquals("error", last.type(), "the stream does not end with an error message");
-        assertEquals("OverMaxRecordSize", last.headers().get(":error-code"));
-        assertEquals("The length of a record in the input or result is greater than the maxCharsPerRecord limit of 1 MB.",
-                last.headers().get(":error-message"));
+        assertEquals(code, last.headers().get(":error-code"));
+        assertEquals(message, last.headers().get(":error-message"));
         assertEquals(0, last.payload().length);
         assertEquals(records, records(events));
         assertTrue(events.stream().noneMatch(event -> "Stats".equals(event.type()) || "End".equals(event.type())),

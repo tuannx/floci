@@ -1379,6 +1379,12 @@ RETURNS integer LANGUAGE sql IMMUTABLE STRICT AS $floci$
     SELECT octet_length(value)
 $floci$;
 
+-- PostgreSQL's built-in textlen(text) already matches LEN for CHAR and VARCHAR.
+CREATE OR REPLACE FUNCTION pg_catalog.textlen(value pg_catalog.varbyte)
+RETURNS integer LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT pg_catalog.len(value)
+$floci$;
+
 CREATE OR REPLACE FUNCTION pg_catalog.charindex(sub text, str text)
 RETURNS integer LANGUAGE sql IMMUTABLE STRICT AS $floci$
     SELECT strpos(str, sub)
@@ -1621,6 +1627,26 @@ RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $floci$
     SELECT floci_internal.sha1_bytes(convert_to(value, 'UTF8'))
 $floci$;
 
+CREATE OR REPLACE FUNCTION pg_catalog.sha1(value pg_catalog.varbyte)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT pg_catalog.func_sha1(value)
+$floci$;
+
+CREATE OR REPLACE FUNCTION pg_catalog.sha1(value text)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT pg_catalog.func_sha1(value)
+$floci$;
+
+CREATE OR REPLACE FUNCTION pg_catalog.sha(value pg_catalog.varbyte)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT pg_catalog.func_sha1(value)
+$floci$;
+
+CREATE OR REPLACE FUNCTION pg_catalog.sha(value text)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT pg_catalog.func_sha1(value)
+$floci$;
+
 CREATE OR REPLACE FUNCTION pg_catalog.fnv_hash(value text)
 RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS $floci$
     SELECT floci_internal.fnv_hash_bytes(convert_to(value, 'UTF8'))
@@ -1763,3 +1789,13 @@ CREATE OR REPLACE FUNCTION pg_catalog.json_extract_array_element_text(json_strin
 RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $floci$
     SELECT pg_catalog.json_extract_array_element_text(json_string, pos, false)
 $floci$;
+
+-- 23. Conditional expressions
+-- The proxy rewrites DECODE with several search values into a CASE over this lookup. Element 1 is the expression and
+-- the rest are its search values. Returns the subscript of the first match, treating two NULLs as equal, or NULL.
+CREATE OR REPLACE FUNCTION floci_internal.decode_index(candidates anyarray)
+RETURNS integer LANGUAGE sql IMMUTABLE AS $floci$
+    SELECT array_position(candidates, candidates[1], 2)
+$floci$;
+
+GRANT EXECUTE ON FUNCTION floci_internal.decode_index(anyarray) TO PUBLIC;

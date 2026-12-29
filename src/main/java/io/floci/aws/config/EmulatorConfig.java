@@ -1013,6 +1013,14 @@ public interface EmulatorConfig extends FlociCoreConfig {
     interface AmplifyGen3ServiceConfig {
         @WithDefault("true")
         boolean enabled();
+
+        /** The image builds and servers run in. AWS has both on Node.js 24, and publishes no copy of its own image. */
+        @WithDefault("node:24")
+        String buildImage();
+
+        /** The PostgreSQL image of the databases of an app's backend. AWS has version 17. */
+        @WithDefault("postgres:17-alpine")
+        String databaseImage();
     }
 
     interface AmplifyUiBuilderServiceConfig {
@@ -3308,6 +3316,10 @@ public interface EmulatorConfig extends FlociCoreConfig {
          */
         @WithDefault("0")
         long queryCompletionDelayMs();
+
+        /** Publish IncomingLogEvents in the AWS/Logs namespace. */
+        @WithDefault("true")
+        boolean cloudwatchMetricsEnabled();
     }
 
     interface CloudWatchMetricsServiceConfig {
@@ -3953,11 +3965,26 @@ public interface EmulatorConfig extends FlociCoreConfig {
         @WithDefault("stub")
         String backend();
 
+        /**
+         * Optional ordered list of model-prefix to backend routes. First matching prefix wins;
+         * unmatched model IDs fall back to {@link #backend()}.
+         */
+        @WithDefault("")
+        List<BedrockBackendRouteConfig> backendRoutes();
+
         BedrockProxyConfig proxy();
 
         BedrockCliConfig cli();
 
         BedrockGuardrailsConfig guardrails();
+    }
+
+    interface BedrockBackendRouteConfig {
+        /** Non-blank literal prefix matched against the incoming Bedrock model ID. */
+        Optional<String> modelPrefix();
+
+        /** Target backend for matching model IDs: {@code stub}, {@code proxy}, or {@code cli}. */
+        Optional<String> backend();
     }
 
     interface BedrockGuardrailsConfig {
@@ -5678,11 +5705,17 @@ public interface EmulatorConfig extends FlociCoreConfig {
 
         /**
          * Most container creates and starts sent to the Docker daemon at once; more wait, up to
-         * {@link #connectionRequestTimeoutSeconds}, for one to finish. 0 means twice the CPUs Floci
+         * {@link #launchSlotTimeoutSeconds}, for one to finish. 0 means twice the CPUs Floci
          * sees, and at least 4. Image pulls, stops, removes and every other call are not limited here.
          */
         @WithDefault("0")
         int maxConcurrentLaunches();
+
+        /**
+         * How long a container create or start waits, in seconds, while {@link #maxConcurrentLaunches}
+         * others run, before it fails. Unset means as long as {@link #connectionRequestTimeoutSeconds}.
+         */
+        Optional<Integer> launchSlotTimeoutSeconds();
 
         /**
          * Whether Lambda containers' exits are seen through one Docker events subscription for the whole

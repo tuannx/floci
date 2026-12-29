@@ -480,10 +480,13 @@ floci:
     breaker-failure-threshold: 3
     breaker-probe-interval-seconds: 5
     # FLOCI_DOCKER_MAX_CONCURRENT_LAUNCHES: most container creates and starts sent to the daemon at
-    # once; more wait up to connection-request-timeout-seconds for one to finish. 0 = twice the CPUs
+    # once; more wait up to launch-slot-timeout-seconds for one to finish. 0 = twice the CPUs
     # Floci sees, at least 4. Keep in step with the @WithDefault on
     # EmulatorConfig.DockerConfig.maxConcurrentLaunches: a value set here WINS over the annotation.
     max-concurrent-launches: 0
+    # FLOCI_DOCKER_LAUNCH_SLOT_TIMEOUT_SECONDS: how long a create or start waits for one of them to
+    # finish before it fails. Unset = as long as connection-request-timeout-seconds.
+    # launch-slot-timeout-seconds:
     # FLOCI_DOCKER_EVENTS_EXIT_DETECTION: see Lambda containers exit through one Docker events
     # subscription instead of a wait stream per container. Keep in step with the @WithDefault on
     # EmulatorConfig.DockerConfig.eventsExitDetection: a value set here WINS over the annotation.
@@ -884,6 +887,7 @@ floci:
     cloudwatchlogs:
       enabled: true
       max-events-per-query: 10000
+      cloudwatch-metrics-enabled: true
       max-stored-events: 20000
     cloudwatchmetrics:
       enabled: true
@@ -1150,6 +1154,11 @@ floci:
     bedrock-runtime:
       enabled: true
       backend: stub
+      # backend-routes:                # Optional ordered model-prefix routes; first match wins, unmatched models use backend above
+      #   - model-prefix: anthropic.claude-   # (FLOCI_SERVICES_BEDROCK_RUNTIME_BACKEND_ROUTES_0__MODEL_PREFIX / _0__BACKEND)
+      #     backend: cli
+      #   - model-prefix: meta.llama
+      #     backend: proxy
       proxy:
         passthrough: false
         error-body-timeout-millis: 1000
@@ -1448,6 +1457,8 @@ floci:
       enabled: true
     amplifygen3:
       enabled: true
+      build-image: "node:24"                   # FLOCI_SERVICES_AMPLIFYGEN3_BUILD_IMAGE
+      database-image: "postgres:17-alpine"     # FLOCI_SERVICES_AMPLIFYGEN3_DATABASE_IMAGE
     amplifyuibuilder:
       enabled: true
       # docker-network: floci-network
