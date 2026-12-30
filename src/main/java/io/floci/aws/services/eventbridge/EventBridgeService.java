@@ -954,13 +954,10 @@ public class EventBridgeService implements ResourceProvider, StoredResourceArns 
 
     private String targetRuleCursorScope(String targetArn, String suppliedBus, String effectiveBus,
                                          Integer limit, String region) {
-        StringBuilder scope = new StringBuilder();
-        for (String value : List.of(regionResolver.getAccountId(), regionResolver.partitionForRegion(region),
-                region, effectiveBus, targetArn, limit == null ? "omitted" : limit.toString(),
-                suppliedBus == null ? "" : suppliedBus)) {
-            scope.append(value.length()).append(':').append(value);
-        }
-        return "target-rules:" + Digests.sha256Hex(scope.toString());
+        String scope = Pagination.lengthPrefixedScope("", "", regionResolver.getAccountId(),
+                regionResolver.partitionForRegion(region), region, effectiveBus, targetArn,
+                limit == null ? "omitted" : limit.toString(), suppliedBus == null ? "" : suppliedBus);
+        return "target-rules:" + Digests.sha256Hex(scope);
     }
 
     public List<Target> listTargetsByRule(String ruleName, String busName, String region) {
@@ -1546,26 +1543,32 @@ public class EventBridgeService implements ResourceProvider, StoredResourceArns 
         if (pattern == null || !pattern.isObject()) {
             throw new AwsException("InvalidEventPatternException", "Event pattern must be a JSON object.", 400);
         }
-        validateNumericPatterns(pattern);
+        validateFilters(pattern);
     }
 
-    private void validateNumericPatterns(JsonNode pattern) {
+    private void validateFilters(JsonNode pattern) {
         Iterator<Map.Entry<String, JsonNode>> fields = pattern.properties().iterator();
         while (fields.hasNext()) {
             Map.Entry<String, JsonNode> field = fields.next();
             JsonNode expected = field.getValue();
             if ("$or".equals(field.getKey()) && expected.isArray()) {
                 for (JsonNode branch : expected) {
-                    validateNumericPatterns(branch);
+                    validateFilters(branch);
                 }
             } else if (expected.isObject()) {
-                validateNumericPatterns(expected);
+                validateFilters(expected);
             } else if (expected.isArray()) {
                 for (JsonNode filter : expected) {
                     if (filter.isObject() && filter.has("numeric") && !isValidNumericFilter(filter.get("numeric"))) {
                         throw new AwsException("InvalidEventPatternException",
                                 "numeric must contain one comparison or a lower bound followed by an upper bound"
                                         + " with a strictly greater endpoint.", 400);
+                    }
+                    if (filter.isObject() && filter.has("cidr")) {
+                        CidrFilter.refusal(filter.get("cidr")).ifPresent(reason -> {
+                            throw new AwsException("InvalidEventPatternException",
+                                    "Event pattern is not valid. Reason: " + reason, 400);
+                        });
                     }
                 }
             }
@@ -1803,6 +1806,9 @@ public class EventBridgeService implements ResourceProvider, StoredResourceArns 
                 JsonNode wildcard = element.get("wildcard");
                 return value != null && wildcard.isString()
                         && StarWildcard.matchesEscaped(JsonNodes.asText(wildcard), value);
+            }
+            if (element.has("cidr")) {
+                return CidrFilter.matches(element.get("cidr"), value);
             }
             if (element.has("equals-ignore-case")) {
                 return value != null && value.equalsIgnoreCase(JsonNodes.asText(element.get("equals-ignore-case")));
@@ -2253,13 +2259,8 @@ public class EventBridgeService implements ResourceProvider, StoredResourceArns 
 
     private String filteredListScope(String operation, String region, String namePrefix, String eventSourceArn,
                                     Enum<?> state) {
-        String[] parts = {regionResolver.getAccountId(), region, blankToEmpty(namePrefix),
-                blankToEmpty(eventSourceArn), state == null ? "" : state.name()};
-        StringBuilder scope = new StringBuilder("events:").append(operation);
-        for (String part : parts) {
-            scope.append(':').append(part.length()).append(':').append(part);
-        }
-        return scope.toString();
+        return Pagination.lengthPrefixedScope("events:" + operation, ":", regionResolver.getAccountId(),
+                region, blankToEmpty(namePrefix), blankToEmpty(eventSourceArn), state == null ? "" : state.name());
     }
 
     private static String blankToEmpty(String value) {

@@ -1337,17 +1337,25 @@ public final class RequestResources {
         }
         List<String> arns = new ArrayList<>();
         for (String id : ids) {
-            String arn = "*";
-            for (Map.Entry<String, String> prefix : targets.prefixes().entrySet()) {
-                // A longer, uncovered resource prefix must not borrow a shorter covered type's ARN.
-                if (id.startsWith(prefix.getValue()) && id.indexOf('-', prefix.getValue().length()) < 0) {
-                    arn = idArn(formats.get(prefix.getKey()).format(), id, partition, region, accountId);
-                    break;
-                }
-            }
-            arns.add(arn);
+            arns.add(prefixedArn(targets.prefixes(), formats, id, partition, region, accountId).orElse("*"));
         }
         return List.copyOf(arns);
+    }
+
+    /**
+     * The ARN of the resource an id names, of the type whose id prefix it begins with ({@code prefixes}), by that
+     * type's format; empty for an id beginning with none.
+     */
+    private static Optional<String> prefixedArn(Map<String, String> prefixes,
+                                                Map<String, RequestResourceMembers.ArnFormat> formats, String id,
+                                                String partition, String region, String accountId) {
+        for (Map.Entry<String, String> prefix : prefixes.entrySet()) {
+            // A longer, uncovered resource prefix must not borrow a shorter covered type's ARN.
+            if (id.startsWith(prefix.getValue()) && id.indexOf('-', prefix.getValue().length()) < 0) {
+                return Optional.of(idArn(formats.get(prefix.getKey()).format(), id, partition, region, accountId));
+            }
+        }
+        return Optional.empty();
     }
 
     /**
@@ -1512,6 +1520,12 @@ public final class RequestResources {
                 }
             } else if (resource.path() != null) {
                 pathed(arns, resource, formats, form, body, partition, region, accountId, stored);
+            } else if (resource.through() != null && !resource.prefixes().isEmpty()) {
+                // A member giving a resource's id names it by the type whose prefix the id begins with.
+                if (!isNull(body, resource.through())) {
+                    values(form, body, resource.through()).forEach(id -> prefixedArn(resource.prefixes(), formats,
+                            id, partition, region, accountId).ifPresent(arns::add));
+                }
             } else if (resource.through() != null) {
                 through(arns, resource, formats, form, body, region, stored);
             } else if (!resource.find().isEmpty()) {
@@ -3010,6 +3024,76 @@ public final class RequestResources {
                                    String region, String accountId) {
         return render(RequestResourceMembers.table().formats().get(namespace).get(type).format(), filling, partition,
                 region, accountId);
+    }
+
+    /**
+     * The ARN of the namespace's resource of {@code type}, each of its {@code variables} taking its value in
+     * {@code filling}, the Region and account those of {@code region} and {@code accountId} it leaves out, in the
+     * partition {@code partitionOf} gives the Region it takes; null when it leaves out another variable, or when a
+     * Region or account it is given would move the ARN's other parts (a {@code PeerRegion} of
+     * {@code eu-west-1:111111111111:vpc/x} is no Region).
+     */
+    public static String filledArn(String namespace, String type, Set<String> variables, Map<String, String> filling,
+                                   String region, String accountId, UnaryOperator<String> partitionOf) {
+        Map<String, String> others = new HashMap<>(filling);
+        String arnRegion = others.remove("Region");
+        String arnAccount = others.remove("Account");
+        if (!others.keySet().containsAll(variables.stream()
+                .filter(variable -> !"Region".equals(variable) && !"Account".equals(variable)).toList())) {
+            return null;
+        }
+        arnRegion = arnRegion == null ? region : arnRegion;
+        arnAccount = arnAccount == null ? accountId : arnAccount;
+        String arn = filledArn(namespace, type, others, partitionOf.apply(arnRegion), arnRegion, arnAccount);
+        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+        return parsed.region().equals(arnRegion) && parsed.accountId().equals(arnAccount) ? arn : null;
+    }
+
+    /**
+     * The ARN a structure key's {@code structure} gives, each variable of the key's type filled by the field of it the
+     * key's {@code fill} names, as {@link #filledArn(String, String, Set, Map, String, String, UnaryOperator)} fills
+     * it (a peering connection's {@code AccepterVpcInfo}, the accepter VPC in its own Region and account); null when
+     * the structure is absent or leaves a field out.
+     */
+    static String structureArn(String namespace, RequestResourceMembers.ResourceKey spec, JsonNode structure,
+                               String region, String accountId, UnaryOperator<String> partitionOf) {
+        if (structure == null || !structure.isObject()) {
+            return null;
+        }
+        Map<String, String> filling = new HashMap<>();
+        spec.fill().forEach((variable, field) -> {
+            String value = RecordMembers.scalar(structure, field);
+            if (value != null && !value.isBlank()) {
+                filling.put(variable, value);
+            }
+        });
+        return filling.size() != spec.fill().size() ? null
+                : filledArn(namespace, spec.arn(), spec.fill().keySet(), filling, region, accountId, partitionOf);
+    }
+
+    /**
+     * The ARN of the resource a record of one of the namespace's types gives in its {@code described} member, as
+     * botocore names it, filled by the structure key the table reads from that member of the type's record
+     * ({@link #structureArn}: a peering connection's {@code AccepterVpcInfo}, by {@code ec2:AccepterVpc}, the accepter
+     * VPC in its own Region and account); {@code held} gives the record of a type the caller holds, null for none.
+     * Empty when no type's structure key reads that member, the caller holds no record of such a type, or the
+     * structure leaves out a field the ARN needs.
+     */
+    public static Optional<String> describedArn(String namespace, String described, Function<String, Object> held,
+                                                String region, String accountId, UnaryOperator<String> partitionOf) {
+        for (Map.Entry<String, Map<String, RequestResourceMembers.ResourceKey>> type : RequestResourceMembers.table()
+                .resourceKeys().getOrDefault(namespace, Map.of()).entrySet()) {
+            for (RequestResourceMembers.ResourceKey key : type.getValue().values()) {
+                Object record = key.member().equals(described) && !key.fill().isEmpty() ? held.apply(type.getKey())
+                        : null;
+                if (record != null) {
+                    return Optional.ofNullable(structureArn(namespace, key,
+                            RecordMembers.member(RecordMembers.tree(record), described), region, accountId,
+                            partitionOf));
+                }
+            }
+        }
+        return Optional.empty();
     }
 
     /**

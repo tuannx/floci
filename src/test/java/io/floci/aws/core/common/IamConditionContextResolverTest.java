@@ -69,6 +69,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -1454,7 +1455,10 @@ class IamConditionContextResolverTest {
 
     /**
      * The EC2 user guide's ec2:Attribute: the attribute a request names in its Attribute property, and each property's
-     * value under ec2:Attribute/ its name, an object's Value for one holding only that.
+     * value under ec2:Attribute/ its name, an object's Value for one holding only that. Where AWS's managed policies
+     * compare ec2:Attribute to the names of an action's properties (AmazonRDSCustomServiceRolePolicy's InstanceType on
+     * ModifyInstanceAttribute), it holds the name of each property of that kind the request sets as well: an
+     * AttributeValue object's, so not the primitive Value, which sets the attribute the Attribute property names.
      */
     @Test
     void anAttributeKeyHoldsThePropertyTheRequestSets() {
@@ -1475,7 +1479,50 @@ class IamConditionContextResolverTest {
         query.add("InstanceType.Value", "t3.large");
         conditions = resolver.resolve("ec2", "ec2:ModifyInstanceAttribute", queryRequest("ec2", query));
         assertEquals(List.of("t3.large"), conditions.get("ec2:Attribute/InstanceType"));
-        assertFalse(conditions.containsKey("ec2:Attribute"));
+        assertEquals(List.of("InstanceType"), conditions.get("ec2:Attribute"));
+    }
+
+    /**
+     * AWS-SSM-RemediationAutomation-ExecutionRolePolicy allows ModifyVpcAttribute where ec2:Attribute is
+     * EnableDnsSupport or EnableDnsHostnames, the properties of its request: the key holds the name of the one the
+     * request sets, and nothing where it sets none.
+     */
+    @Test
+    void aVpcAttributeChangesAttributeKeyIsThePropertyItSets() {
+        MultivaluedMap<String, String> query = new MultivaluedHashMap<>();
+        query.add("Action", "ModifyVpcAttribute");
+        query.add("VpcId", "vpc-target");
+        query.add("EnableDnsSupport.Value", "true");
+        Map<String, List<String>> conditions = resolver.resolve("ec2", "ec2:ModifyVpcAttribute",
+                queryRequest("ec2", query));
+        assertEquals(List.of("EnableDnsSupport"), conditions.get("ec2:Attribute"));
+        assertEquals(List.of("true"), conditions.get("ec2:Attribute/EnableDnsSupport"));
+
+        query.remove("EnableDnsSupport.Value");
+        query.add("EnableNetworkAddressUsageMetrics.Value", "false");
+        conditions = resolver.resolve("ec2", "ec2:ModifyVpcAttribute", queryRequest("ec2", query));
+        assertEquals(List.of("EnableNetworkAddressUsageMetrics"), conditions.get("ec2:Attribute"));
+
+        query.remove("EnableNetworkAddressUsageMetrics.Value");
+        conditions = resolver.resolve("ec2", "ec2:ModifyVpcAttribute", queryRequest("ec2", query));
+        assertFalse(conditions != null && conditions.containsKey("ec2:Attribute"));
+    }
+
+    /**
+     * The EC2 user guide's example policy denies ModifyImageAttribute where ec2:Attribute is Description ("The
+     * condition key denies all requests that attempt to modify an image's description"): a request setting the image's
+     * Description.Value holds Description.
+     */
+    @Test
+    void anImageDescriptionChangesAttributeKeyIsDescription() {
+        MultivaluedMap<String, String> query = new MultivaluedHashMap<>();
+        query.add("Action", "ModifyImageAttribute");
+        query.add("ImageId", "ami-target");
+        query.add("Description.Value", "Production");
+        Map<String, List<String>> conditions = resolver.resolve("ec2", "ec2:ModifyImageAttribute",
+                queryRequest("ec2", query));
+        assertEquals(List.of("Description"), conditions.get("ec2:Attribute"));
+        assertEquals(List.of("Production"), conditions.get("ec2:Attribute/Description"));
     }
 
     /**
@@ -1874,6 +1921,80 @@ class IamConditionContextResolverTest {
                 "{\"cluster\":\"" + ecs + "cluster/blue\",\"service\":\"api\",\"taskDefinition\":\"web\"}"));
         assertEquals(List.of(ecs + "cluster/blue"), taskSet.get("ecs:cluster"));
         assertEquals(List.of(ecs + "service/blue/api"), taskSet.get("ecs:service"));
+    }
+
+    /**
+     * A restore or a read replica leaving a member out holds the key of what it takes from what it restores or
+     * replicates, as botocore documents the member's default: a CreateDBInstanceReadReplica's
+     * {@code rds:DatabaseClass} the class of the instance its SourceDBInstanceIdentifier names, a
+     * RestoreDBInstanceFromDBSnapshot's {@code rds:DatabaseClass}, {@code rds:DatabaseEngine} and {@code rds:Piops}
+     * what its snapshot's record holds, {@code 0} for a snapshot holding no Provisioned IOPS and none for one whose
+     * IOPS its record does not know, and a
+     * RestoreDBInstanceToPointInTime's {@code rds:DatabaseClass} what the record of the automated backup it names
+     * holds. A member the request gives is read as it is, one holding a blank value gives none, a source the request
+     * names by its whole ARN in another Region is the one at that ARN, and a source no record is held of gives nothing.
+     */
+    @Test
+    void aRestoreOrAReplicaTakesTheKeysOfItsSourceWhereItGivesNone() {
+        String instance = "arn:aws:rds:us-east-1:123456789012:db:source";
+        String west = "arn:aws:rds:us-west-2:123456789012:db:source";
+        String snapshot = "arn:aws:rds:us-east-1:123456789012:snapshot:nightly";
+        String old = "arn:aws:rds:us-east-1:123456789012:snapshot:old";
+        String backup = "arn:aws:rds:us-east-1:123456789012:auto-backup:ab-source";
+        IamConditionContextResolver reading = resolverReading(new StoredResourceArns() {
+            @Override
+            public String namespace() {
+                return "rds";
+            }
+
+            @Override
+            public Optional<String> find(String type, List<String> names, String region) {
+                return Optional.empty();
+            }
+
+            @Override
+            public Map<String, List<String>> recordedValues(String arn, Collection<String> members) {
+                if (instance.equals(arn) || backup.equals(arn)) {
+                    return Map.of("DBInstanceClass", List.of("db.t3.micro"));
+                }
+                if (west.equals(arn)) {
+                    return Map.of("DBInstanceClass", List.of("db.m5.large"));
+                }
+                if (old.equals(arn)) {
+                    return Map.of("DBInstanceClass", List.of("db.t3.small"), "Iops", List.of());
+                }
+                return snapshot.equals(arn) ? Map.of("DBInstanceClass", List.of("db.t3.small"),
+                        "Engine", List.of("postgres")) : Map.of();
+            }
+        });
+        String replica = "Action=CreateDBInstanceReadReplica&Version=2014-10-31&DBInstanceIdentifier=replica";
+        assertEquals(List.of("db.t3.micro"), reading.resolve("rds", "rds:CreateDBInstanceReadReplica",
+                formRequest(replica + "&SourceDBInstanceIdentifier=source")).get("rds:DatabaseClass"));
+        assertEquals(List.of("db.r5.large"), reading.resolve("rds", "rds:CreateDBInstanceReadReplica",
+                formRequest(replica + "&SourceDBInstanceIdentifier=source&DBInstanceClass=db.r5.large"))
+                .get("rds:DatabaseClass"));
+        assertEquals(List.of("db.t3.micro"), reading.resolve("rds", "rds:CreateDBInstanceReadReplica",
+                formRequest(replica + "&SourceDBInstanceIdentifier=source&DBInstanceClass=")).get("rds:DatabaseClass"));
+        assertEquals(List.of("db.m5.large"), reading.resolve("rds", "rds:CreateDBInstanceReadReplica",
+                formRequest(replica + "&SourceDBInstanceIdentifier=" + west)).get("rds:DatabaseClass"));
+        Map<String, List<String>> gone = reading.resolve("rds", "rds:CreateDBInstanceReadReplica",
+                formRequest(replica + "&SourceDBInstanceIdentifier=gone"));
+        assertTrue(gone == null || !gone.containsKey("rds:DatabaseClass"), String.valueOf(gone));
+        Map<String, List<String>> restored = reading.resolve("rds", "rds:RestoreDBInstanceFromDBSnapshot",
+                formRequest("Action=RestoreDBInstanceFromDBSnapshot&Version=2014-10-31&DBInstanceIdentifier=back"
+                        + "&DBSnapshotIdentifier=nightly"));
+        assertEquals(List.of("db.t3.small"), restored.get("rds:DatabaseClass"));
+        assertEquals(List.of("postgres"), restored.get("rds:DatabaseEngine"));
+        assertEquals(List.of("0"), restored.get("rds:Piops"));
+        Map<String, List<String>> unknown = reading.resolve("rds", "rds:RestoreDBInstanceFromDBSnapshot",
+                formRequest("Action=RestoreDBInstanceFromDBSnapshot&Version=2014-10-31&DBInstanceIdentifier=back"
+                        + "&DBSnapshotIdentifier=old"));
+        assertEquals(List.of("db.t3.small"), unknown.get("rds:DatabaseClass"));
+        assertFalse(unknown.containsKey("rds:Piops"), String.valueOf(unknown));
+        Map<String, List<String>> then = reading.resolve("rds", "rds:RestoreDBInstanceToPointInTime",
+                formRequest("Action=RestoreDBInstanceToPointInTime&Version=2014-10-31&TargetDBInstanceIdentifier=then"
+                        + "&UseLatestRestorableTime=true&SourceDBInstanceAutomatedBackupsArn=" + backup));
+        assertEquals(List.of("db.t3.micro"), then.get("rds:DatabaseClass"));
     }
 
     /**
@@ -2460,7 +2581,7 @@ class IamConditionContextResolverTest {
      */
     /** The zone and tenancy of an instance a request makes are read from the placement it will hold. */
     @Test
-    void aMadeInstancesZoneAndTenancyAreReadFromItsPlacementAndItsMetadataTagsFromItsMetadataOptions() {
+    void aMadeInstancesZoneAndTenancyAreReadFromItsPlacementAndItsMetadataKeysFromItsMetadataOptions() {
         // Qualified: this class imports CDI's Instance.
         io.floci.aws.services.ec2.model.Instance launched = new io.floci.aws.services.ec2.model.Instance();
         launched.setInstanceType("t3.micro");
@@ -2470,6 +2591,7 @@ class IamConditionContextResolverTest {
         launched.setPlacement(placement);
         LaunchTemplateData.MetadataOptions metadata = new LaunchTemplateData.MetadataOptions();
         metadata.setInstanceMetadataTags("enabled");
+        metadata.setHttpTokens("required");
         launched.setMetadataOptions(metadata);
         IamConditionContextResolver reading = resolverReading(new StoredResourceArns() {
             @Override
@@ -2495,6 +2617,7 @@ class IamConditionContextResolverTest {
         assertEquals(List.of("use1-az2"), instances.getFirst().get("ec2:AvailabilityZoneId"));
         assertEquals(List.of("dedicated"), instances.getFirst().get("ec2:Tenancy"));
         assertEquals(List.of("enabled"), instances.getFirst().get("ec2:InstanceMetadataTags"));
+        assertEquals(List.of("required"), instances.getFirst().get("ec2:MetadataHttpTokens"));
         assertEquals(List.of("t3.micro"), instances.getFirst().get("ec2:InstanceType"));
     }
 

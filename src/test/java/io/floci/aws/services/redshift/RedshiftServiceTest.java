@@ -987,8 +987,8 @@ class RedshiftServiceTest {
         for (int index = 0; index < options.length; index += 2) {
             params.putSingle(options[index], options[index + 1]);
         }
-        RedshiftQueryHandler query = new RedshiftQueryHandler(service, credentialBroker,
-                mock(EmulatorConfig.class), mock(RedshiftIamDbUserResolver.class), regionResolver);
+        RedshiftQueryHandler query = new RedshiftQueryHandlerBuilder().service(service)
+                .credentialBroker(credentialBroker).regionResolver(regionResolver).build();
         query.handle("DeleteCluster", params);
     }
 
@@ -1084,6 +1084,83 @@ class RedshiftServiceTest {
         verify(proxyManager).startProxy(eq("111111111111:c1"), anyInt(), eq("localhost"), eq(5432),
                 anyString(), eq("admin"), eq("pw"), eq("dev"), any(), eq(List.of(role)), eq(role), any());
         verify(clusterBackend, atLeastOnce()).flush();
+    }
+
+    @Test
+    void createClusterPersistsTags() {
+        Map<String, String> tags = new LinkedHashMap<>();
+        tags.put("env", "dev");
+        tags.put("team", "platform");
+        when(cm.start("111111111111", "c1", "admin", "pw"))
+                .thenReturn(new RedshiftContainerHandle("container", "c1", "localhost", 5432));
+
+        Cluster cluster = service.createCluster("c1", "dc2.large", "admin", "pw",
+                null, List.of(), List.of(), null, null, tags);
+
+        assertEquals(tags, cluster.getTags());
+        verify(clusterBackend, atLeastOnce()).flush();
+    }
+
+    @Test
+    void createClusterWithManagedMasterPasswordPersistsTags() {
+        Map<String, String> tags = Map.of("env", "prod");
+        Secret secret = new Secret();
+        secret.setArn("arn:aws:secretsmanager:us-east-1:111111111111:secret:redshift/c1-abc");
+        when(cm.start(eq("111111111111"), eq("c1"), eq("admin"), anyString()))
+                .thenReturn(new RedshiftContainerHandle("container", "c1", "localhost", 5432));
+        when(secretsManagerService.createSecret(anyString(), anyString(), isNull(), anyString(), isNull(),
+                anyList(), eq("redshift"), eq("us-east-1"))).thenReturn(secret);
+
+        Cluster cluster = service.createClusterWithManagedMasterPassword("c1", "dc2.large", "admin",
+                null, List.of(), List.of(), null, "us-east-1", null, null, tags);
+
+        assertEquals(tags, cluster.getTags());
+        verify(clusterBackend, atLeastOnce()).flush();
+    }
+
+    @Test
+    void createClusterRejectsInvalidTagsBeforeStartingContainer() {
+        Map<String, String> blankKey = Map.of(" ", "v");
+        assertEquals("InvalidTagFault", assertThrows(AwsException.class,
+                () -> service.createCluster("c1", "dc2.large", "admin", "pw",
+                        null, List.of(), List.of(), null, null, blankKey)).getErrorCode());
+
+        Map<String, String> reservedKey = Map.of("AWS:stack", "v");
+        assertEquals("InvalidTagFault", assertThrows(AwsException.class,
+                () -> service.createCluster("c1", "dc2.large", "admin", "pw",
+                        null, List.of(), List.of(), null, null, reservedKey)).getErrorCode());
+
+        Map<String, String> nullKey = new HashMap<>();
+        nullKey.put(null, "v");
+        assertEquals("InvalidTagFault", assertThrows(AwsException.class,
+                () -> service.createCluster("c1", "dc2.large", "admin", "pw",
+                        null, List.of(), List.of(), null, null, nullKey)).getErrorCode());
+
+        Map<String, String> nullValue = new HashMap<>();
+        nullValue.put("k", null);
+        assertEquals("InvalidTagFault", assertThrows(AwsException.class,
+                () -> service.createClusterWithManagedMasterPassword("c1", "dc2.large", "admin",
+                        null, List.of(), List.of(), null, "us-east-1", null, null, nullValue)).getErrorCode());
+
+        Map<String, String> longKey = Map.of("k".repeat(129), "v");
+        assertEquals("InvalidTagFault", assertThrows(AwsException.class,
+                () -> service.createCluster("c1", "dc2.large", "admin", "pw",
+                        null, List.of(), List.of(), null, null, longKey)).getErrorCode());
+
+        Map<String, String> longValue = Map.of("k", "v".repeat(257));
+        assertEquals("InvalidTagFault", assertThrows(AwsException.class,
+                () -> service.createClusterWithManagedMasterPassword("c1", "dc2.large", "admin",
+                        null, List.of(), List.of(), null, "us-east-1", null, null, longValue)).getErrorCode());
+
+        Map<String, String> tooMany = new LinkedHashMap<>();
+        for (int i = 0; i < 51; i++) {
+            tooMany.put("k" + i, "v" + i);
+        }
+        assertEquals("TagLimitExceededFault", assertThrows(AwsException.class,
+                () -> service.createCluster("c1", "dc2.large", "admin", "pw",
+                        null, List.of(), List.of(), null, null, tooMany)).getErrorCode());
+
+        verifyNoInteractions(cm);
     }
 
     @Test

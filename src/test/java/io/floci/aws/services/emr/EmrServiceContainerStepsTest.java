@@ -3614,7 +3614,7 @@ class EmrServiceContainerStepsTest {
         // It listens for Floci at the port its zeppelin-env names, ahead of its zeppelin-site's, with no time limit.
         assertEquals(9002, job.listenPort());
         assertEquals(Duration.ZERO, job.timeout());
-        assertEquals(EmrZeppelin.site(Map.of("zeppelin.server.port", "9001")),
+        assertEquals(EmrZeppelin.site(Map.of("zeppelin.server.port", "9001"), false),
                 job.environment().get(EmrZeppelin.SITE_VARIABLE));
         assertEquals("9002", job.environment().get(EmrZeppelin.PORT_VARIABLE));
         // Its Spark interpreter's spark-submit gets the cluster's spark-env, as a step does.
@@ -3684,7 +3684,7 @@ class EmrServiceContainerStepsTest {
         Map<String, String> oozieSite = new LinkedHashMap<>();
         oozieSite.put("oozie.http.port", "11001");
         oozieSite.put("oozie.service.coord.check.maximum.frequency", "false");
-        assertEquals(EmrOozie.site(oozieSite, fixture.clusterStorage.hdfs.get(0).get(1)),
+        assertEquals(EmrOozie.site(oozieSite, fixture.clusterStorage.hdfs.get(0).get(1), false),
                 job.environment().get(EmrOozie.SITE_VARIABLE));
         assertEquals("export OOZIE_HEAPSIZE='2048'", job.environment().get(EmrOozie.ENV_VARIABLE));
         assertEquals("/user/oozie/share/lib", job.environment().get(EmrOozie.LIBPATH_VARIABLE));
@@ -3874,8 +3874,8 @@ class EmrServiceContainerStepsTest {
         // of the cluster's to reach.
         ClusterStorage.Yarn yarn = fixture.clusterStorage.yarns.get(0);
         assertEquals(new ClusterStorage.Hue("gethue/hue:4.11.0", 1024, 8889, false,
-                "[desktop]\nhttp_port=8889\n[[database]]\nengine=mysql\n", 0, false, 0, 0, false, EmrHue.HIVE_CONF,
-                null), hueOf(yarn));
+                "[desktop]\nhttp_port=8889\n[[database]]\nengine=mysql\n", 0, false, 0, false, 0, false,
+                EmrHue.HIVE_CONF, null), hueOf(yarn));
         // The NameNode lets Hue's user act for those signed in to it.
         assertEquals(EmrHue.PROXY_USER, yarn.coreSite());
         assertEquals(0, fixture.stepThreadsWaiting());
@@ -3925,8 +3925,65 @@ class EmrServiceContainerStepsTest {
         oozieSite.put("oozie.service.ProxyUserService.proxyuser.hue.hosts", "ip-10-0-0-9.ec2.internal");
         oozieSite.put("oozie.service.ProxyUserService.proxyuser.hue.groups", "*");
         oozieSite.put("oozie.http.port", "11001");
-        assertEquals(EmrOozie.site(oozieSite, fixture.clusterStorage.hdfs.get(0).get(1)),
+        assertEquals(EmrOozie.site(oozieSite, fixture.clusterStorage.hdfs.get(0).get(1), false),
                 oozie.environment().get(EmrOozie.SITE_VARIABLE));
+    }
+
+    @Test
+    void aClustersOozieServesHttpsWithItsPemCertificatesFromEmr730AndItsHostAndHueReachItSoAsItsOwnSiteSays() {
+        fixture.clusterStorage.ownNetwork = true;
+        EmrService withServers = fixture.withHue(false, true, false);
+        createPemSecurityConfiguration(withServers);
+        Map<String, Boolean> launched = new LinkedHashMap<>();
+        Map<String, Integer> ports = new LinkedHashMap<>();
+        Map<String, Boolean> hosted = new LinkedHashMap<>();
+        Map<String, String> hue = new LinkedHashMap<>();
+        Map<String, Boolean> calledBackOverHttp = new LinkedHashMap<>();
+        for (String kind : List.of("emr-7.3.0", "emr-7.2.0", "no-certificates", "own-http", "own-https")) {
+            EmrCluster requested = cluster(kind, true);
+            requested.setApplications("[{\"Name\": \"Hadoop\"}, {\"Name\": \"Oozie\"}, {\"Name\": \"Hue\"}]");
+            requested.setReleaseLabel(kind.startsWith("emr-") ? kind : "emr-7.5.0");
+            if (!kind.equals("no-certificates") && !kind.equals("own-https")) {
+                requested.setSecurityConfiguration("pem");
+            }
+            if (kind.equals("emr-7.3.0")) {
+                requested.setConfigurations("""
+                        [{"Classification": "oozie-site", "Properties": {"oozie.http.port": "11001"}}]""");
+            } else if (kind.equals("own-http")) {
+                requested.setConfigurations("""
+                        [{"Classification": "oozie-site", "Properties": {"oozie.https.enabled": "false"}}]""");
+            } else if (kind.equals("own-https")) {
+                requested.setConfigurations("""
+                        [{"Classification": "oozie-site", "Properties": {"oozie.https.enabled": "true",
+                          "oozie.https.port": "11444"}}]""");
+            }
+            String id = withServers.runJobFlow(requested, REGION).getId();
+            while (fixture.stepThreadsWaiting() > 0) {
+                fixture.runStepThread();
+            }
+            SparkJobRunner.Job job = runner.jobs.stream()
+                    .filter(each -> each.runId().startsWith("oozie-" + id + "-")).findFirst().orElseThrow();
+            launched.put(kind, job.environment().containsKey(EmrOozie.TLS_VARIABLE));
+            ports.put(kind, job.listenPort());
+            hosted.put(kind, withServers.oozieCluster(id).orElseThrow().tls());
+            ClusterStorage.Hue primaryHue = hueOf(fixture.clusterStorage.yarns.getLast());
+            hue.put(kind, primaryHue.ooziePort() + " " + primaryHue.oozieTls());
+            calledBackOverHttp.put(kind, job.environment().get(EmrOozie.SITE_VARIABLE).contains("<name>"
+                    + EmrOozie.BASE_URL_PROPERTY + "</name><value>http://"));
+        }
+
+        // From emr-7.3.0 its server gets Floci's settings for HTTPS; not on an earlier release, nor on a cluster
+        // without certificates.
+        assertEquals(List.of(true, false, false, true, false), List.copyOf(launched.values()));
+        // Its host and Hue's Oozie editor reach its web services API over HTTPS at its HTTPS port, whatever HTTP port
+        // the cluster's oozie-site names, unless that oozie-site turns HTTPS off; and the cluster's own settings for it
+        // serve HTTPS too, at the port they name.
+        assertEquals(List.of(true, false, false, false, true), List.copyOf(hosted.values()));
+        assertEquals(List.of(11443, 11000, 11000, 11000, 11444), List.copyOf(ports.values()));
+        assertEquals(List.of("11443 true", "11000 false", "11000 false", "11000 false", "11444 true"),
+                List.copyOf(hue.values()));
+        // Its launchers call it back over HTTP, at its HTTP port, as EMR's do.
+        assertEquals(List.of(true, true, true, true, true), List.copyOf(calledBackOverHttp.values()));
     }
 
     @Test
@@ -3961,6 +4018,61 @@ class EmrServiceContainerStepsTest {
         assertEquals(List.of(true, false, false), List.copyOf(launched.values()));
         assertEquals(List.of(true, false, false), List.copyOf(hosted.values()));
         assertEquals(List.of(true, false, false), List.copyOf(hue.values()));
+    }
+
+    @Test
+    void aClustersZeppelinServesHttpsWithItsPemCertificatesFromEmr730AndItsHostReachesItSoAsItsOwnSettingsSay() {
+        fixture.clusterStorage.ownNetwork = true;
+        EmrService withZeppelin = fixture.withZeppelin(false, false);
+        createPemSecurityConfiguration(withZeppelin);
+        Map<String, Boolean> launched = new LinkedHashMap<>();
+        Map<String, Integer> ports = new LinkedHashMap<>();
+        Map<String, Boolean> hosted = new LinkedHashMap<>();
+        Map<String, Boolean> served = new LinkedHashMap<>();
+        for (String kind : List.of("emr-7.3.0", "emr-7.2.0", "no-certificates", "own-http", "own-https")) {
+            EmrCluster requested = cluster(kind, true);
+            requested.setApplications("[{\"Name\": \"Spark\"}, {\"Name\": \"Zeppelin\"}]");
+            requested.setReleaseLabel(kind.startsWith("emr-") ? kind : "emr-7.5.0");
+            if (!kind.equals("no-certificates") && !kind.equals("own-https")) {
+                requested.setSecurityConfiguration("pem");
+            }
+            if (kind.equals("emr-7.3.0")) {
+                requested.setConfigurations("""
+                        [{"Classification": "zeppelin-site", "Properties": {"zeppelin.server.port": "9001"}},
+                         {"Classification": "spark-env", "Configurations": [{"Classification": "export",
+                          "Properties": {"ZEPPELIN_SSL": "false"}}]}]""");
+            } else if (kind.equals("own-http")) {
+                requested.setConfigurations("""
+                        [{"Classification": "zeppelin-site", "Properties": {"zeppelin.ssl": "false",
+                          "zeppelin.server.port": "9001"}}]""");
+            } else if (kind.equals("own-https")) {
+                requested.setConfigurations("""
+                        [{"Classification": "zeppelin-env", "Configurations": [{"Classification": "export",
+                          "Properties": {"ZEPPELIN_SSL": "true"}}]},
+                         {"Classification": "zeppelin-site", "Properties": {"zeppelin.server.ssl.port": "9443"}}]""");
+            }
+            String id = withZeppelin.runJobFlow(requested, REGION).getId();
+            while (fixture.stepThreadsWaiting() > 0) {
+                fixture.runStepThread();
+            }
+            SparkJobRunner.Job job = runner.jobs.stream()
+                    .filter(each -> each.runId().startsWith("zeppelin-" + id + "-")).findFirst().orElseThrow();
+            launched.put(kind, job.environment().containsKey(EmrZeppelin.TLS_VARIABLE));
+            ports.put(kind, job.listenPort());
+            hosted.put(kind, withZeppelin.zeppelinCluster(id).orElseThrow().tls());
+            served.put(kind, Boolean.parseBoolean(job.environment().get(EmrZeppelin.SSL_VARIABLE)));
+        }
+
+        // From emr-7.3.0 its server gets Floci's settings for HTTPS; not on an earlier release, nor on a cluster
+        // without certificates.
+        assertEquals(List.of(true, false, false, true, false), List.copyOf(launched.values()));
+        // It serves HTTPS alone, at its SSL port, whatever HTTP port the cluster's zeppelin-site names, which its host
+        // reaches it over, unless the cluster's zeppelin-site turns it off; and the cluster's own settings for it serve
+        // HTTPS too, at the SSL port they name. Its server serves what its host reaches it over, whatever the cluster's
+        // spark-env, which is Spark's alone, says of Zeppelin's HTTPS.
+        assertEquals(List.of(true, false, false, false, true), List.copyOf(hosted.values()));
+        assertEquals(List.copyOf(hosted.values()), List.copyOf(served.values()));
+        assertEquals(List.of(8890, 8890, 8890, 9001, 9443), List.copyOf(ports.values()));
     }
 
     @Test

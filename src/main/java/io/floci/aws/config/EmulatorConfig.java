@@ -1021,6 +1021,17 @@ public interface EmulatorConfig extends FlociCoreConfig {
         /** The PostgreSQL image of the databases of an app's backend. AWS has version 17. */
         @WithDefault("postgres:17-alpine")
         String databaseImage();
+
+        /** The PostgREST image that answers the Data API of an app's backend. */
+        @WithDefault("postgrest/postgrest:v14.18")
+        String dataApiImage();
+
+        /** The image that runs the sign-in of the backends; it needs Node.js and npm. */
+        @WithDefault("node:24-alpine")
+        String authImage();
+
+        /** When set, Floci uses this URL for the sign-in of the backends and starts no container for it. */
+        Optional<String> authUrl();
     }
 
     interface AmplifyUiBuilderServiceConfig {
@@ -1174,7 +1185,7 @@ public interface EmulatorConfig extends FlociCoreConfig {
          * re-pulled.
          * Env: FLOCI_SERVICES_APS_CLOUDWATCH_COLLECTOR_IMAGE
          */
-        @WithDefault("public.ecr.aws/aws-observability/aws-otel-collector:v0.51.0") // partition-literal: configurable; ECR Public exists only in the commercial partition
+        @WithDefault("amazon/aws-otel-collector:v0.51.0")
         String cloudwatchCollectorImage();
 
         /**
@@ -1519,14 +1530,14 @@ public interface EmulatorConfig extends FlociCoreConfig {
         boolean enabled();
 
         /**
-         * Worker threads that run CreateResource provisioning.
+         * Worker threads that run CreateResource and UpdateResource provisioning.
          * Env: FLOCI_SERVICES_CLOUDCONTROL_CREATE_WORKER_THREADS
          */
         @WithDefault("4")
         int createWorkerThreads();
 
         /**
-         * CreateResource requests that may wait for a worker; past that a new create is refused with
+         * Creates and updates that may wait for a worker; past that a new one is refused with
          * ThrottlingException. Env: FLOCI_SERVICES_CLOUDCONTROL_CREATE_QUEUE_CAPACITY
          */
         @WithDefault("64")
@@ -3682,7 +3693,7 @@ public interface EmulatorConfig extends FlociCoreConfig {
         String runnerMode();
 
         /** The image a {@code docker} job run uses: AWS's image for running Glue 5.0 jobs locally. */
-        @WithDefault("public.ecr.aws/glue/aws-glue-libs:5") // partition-literal: configurable; ECR Public exists only in the commercial partition
+        @WithDefault("amazon/aws-glue-libs:5")
         String image();
 
         Optional<String> dockerNetwork();

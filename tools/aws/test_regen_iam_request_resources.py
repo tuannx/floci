@@ -1611,6 +1611,62 @@ def test_a_record_names_the_types_it_links_beside_the_id_a_request_names_it_by(t
     assert r.with_record_through([], MEMBERSHIP_FORMATS, reached, {"Group", "User"}) == []
 
 
+def peering_record_model(documentation):
+    string = {"shape": "String"}
+    side = {"VpcId": string, "OwnerId": string, "Region": string}
+    return {"metadata": {"protocol": "ec2", "apiVersion": "2016-11-15"},
+            "operations": {"AcceptPeering": {"input": {"shape": "AcceptPeeringIn"}, "documentation": documentation}},
+            "shapes": {
+                "String": {"type": "string"},
+                "AcceptPeeringIn": {"type": "structure", "members": {"PeeringId": string}},
+                "Peering": {"type": "structure", "members": {
+                    "PeeringId": string,
+                    "AccepterVpcInfo": {"shape": "VpcInfo",
+                                        "documentation": "<p>Information about the accepter VPC. CIDR blocks are "
+                                                         "returned once active.</p>"},
+                    "RequesterVpcInfo": {"shape": "VpcInfo",
+                                         "documentation": "<p>Information about the requester VPC.</p>"}}},
+                "VpcInfo": {"type": "structure", "members": side}}}
+
+
+PEERING_RECORD_FORMATS = {"peering": "arn:${Partition}:svc:${Region}:${Account}:peering/${PeeringId}",
+                          "vpc": "arn:${Partition}:svc:${Region}:${Account}:vpc/${VpcId}"}
+
+
+def test_a_type_a_record_gives_in_two_fields_is_the_one_the_operations_documentation_names(tmp_path):
+    types = ["peering", "vpc"]
+    named = [{"type": "peering", "fill": {"PeeringId": "PeeringId"}}]
+
+    def through(documentation):
+        data = tmp_path / str(len(list(tmp_path.iterdir())))
+        write_models(data, {"svc": peering_record_model(documentation)})
+        models = r.load_models(data, {"svc"})
+        reached = r.record_reached(models, "AcceptPeering", types)
+        assert reached == {"PeeringId": {"peering": ["vpc"]}}
+        return r.record_described(models, "AcceptPeering",
+                                  r.with_record_through(named, PEERING_RECORD_FORMATS, reached, {"vpc"}), types)
+
+    # AcceptVpcPeeringConnection's documentation names the accepter VPC, the words AccepterVpcInfo's documentation
+    # leads with past those both sides' lead with ("information about the"), and not the requester VPC.
+    assert through("<p>You must accept the connection in the Region of the accepter VPC. If the requester allows "
+                   "it, so does the accepter VPC.</p>") == named + [
+        {"types": ["vpc"], "through": "PeeringId", "described": "AccepterVpcInfo"}]
+    # Naming both sides, or neither, tells none apart, and the VPC stays named by every field giving one.
+    assert through("<p>Either the accepter VPC or the requester VPC.</p>") == named + [
+        {"types": ["vpc"], "through": "PeeringId"}]
+    assert through("<p>Accepts a peering request.</p>") == named + [{"types": ["vpc"], "through": "PeeringId"}]
+    # A type the record gives in one field needs no telling apart.
+    model = peering_record_model("<p>In the Region of the accepter VPC.</p>")
+    del model["shapes"]["Peering"]["members"]["RequesterVpcInfo"]
+    data = tmp_path / "one"
+    write_models(data, {"svc": model})
+    models = r.load_models(data, {"svc"})
+    rows = r.with_record_through(named, PEERING_RECORD_FORMATS, r.record_reached(models, "AcceptPeering", types),
+                                 {"vpc"})
+    assert r.record_described(models, "AcceptPeering", rows, types) == named + [
+        {"types": ["vpc"], "through": "PeeringId"}]
+
+
 def test_a_lookup_finds_the_type_whose_id_it_returns_by_what_its_request_names(tmp_path):
     # GetGroupMembershipId returns the id of the membership of its GroupId and MemberId.UserId.
     write_models(tmp_path, {"svc": membership_model()})
@@ -4113,7 +4169,8 @@ VOLUME_ROWS = [
     {"key": "ec2:VolumeAge", "describes": "age of the volume"},
     {"key": "ec2:VolumeCount", "describes": "number of reads of the volume"},
     {"key": "ec2:PlacementGroupStrategy", "values": ["cluster", "spread", "partition"]},
-    {"key": "ec2:Tenancy", "values": ["default", "dedicated", "host"]}]
+    {"key": "ec2:Tenancy", "values": ["default", "dedicated", "host"]},
+    {"key": "ec2:MetadataHttpTokens", "values": ["optional", "required"]}]
 
 
 def with_documentation(text: str, shape: str = "Integer") -> dict:
@@ -4158,20 +4215,29 @@ def test_a_key_whose_row_gives_its_values_reads_the_member_whose_enum_holds_them
             "Strategy": {"shape": "PlacementStrategy"}, "SpreadLevel": {"shape": "SpreadLevel"}}},
         "Vpc": {"type": "structure", "members": {
             "InstanceTenancy": {"shape": "Tenancy"}, "DefaultTenancy": {"shape": "Tenancy"}}},
+        "Instance": {"type": "structure", "members": {"MetadataOptions": {"shape": "MetadataOptions"}}},
+        "Fleet": {"type": "structure", "members": {
+            "Tokens": {"shape": "HttpTokensState"}, "Options": {"shape": "MetadataOptions"}}},
+        "MetadataOptions": {"type": "structure", "members": {
+            "HttpTokens": {"shape": "HttpTokensState"}, "HttpEndpoint": {"shape": "EndpointState"}}},
         "PlacementStrategy": {"type": "string", "enum": ["cluster", "spread", "partition"]},
         "SpreadLevel": {"type": "string", "enum": ["host", "rack"]},
-        "Tenancy": {"type": "string", "enum": ["default", "dedicated", "host"]}}}
+        "Tenancy": {"type": "string", "enum": ["default", "dedicated", "host"]},
+        "HttpTokensState": {"type": "string", "enum": ["optional", "required"]},
+        "EndpointState": {"type": "string", "enum": ["disabled", "enabled"]}}}
     monkeypatch.setattr(r, "load_models", lambda data, clients: {"ec2": model})
     rows = tmp_path / "ec2-condition-keys.json"
     rows.write_text(json.dumps({"keys": VOLUME_ROWS}), encoding="utf-8")
     monkeypatch.setattr(r, "ROW_KEY_SOURCES", (rows,))
-    keys = ["ec2:PlacementGroupStrategy", "ec2:Tenancy"]
+    keys = ["ec2:PlacementGroupStrategy", "ec2:Tenancy", "ec2:MetadataHttpTokens"]
     document = {"Name": "ec2", "ConditionKeys": [{"Name": key, "Types": ["String"]} for key in keys], "Resources": [
         {"Name": kind, "ARNFormats": [f"arn:${{Partition}}:ec2:${{Region}}:${{Account}}:{kind}/${{Id}}"],
-         "ConditionKeys": keys} for kind in ("placement-group", "vpc")]}
-    # The one member whose enum holds every value; two such members (a VPC's) name none.
-    assert r.resource_keys([document], Path("."), {"ec2": ["ec2"]}) == {"ec2": {"placement-group": {
-        "ec2:PlacementGroupStrategy": {"member": "Strategy"}}}}
+         "ConditionKeys": keys} for kind in ("placement-group", "vpc", "instance", "fleet")]}
+    # The one member, or field of a structure the shape holds (an instance's `MetadataOptions.HttpTokens`), whose enum
+    # holds every value; two such members (a VPC's), or a member and a field (a fleet's), name none.
+    assert r.resource_keys([document], Path("."), {"ec2": ["ec2"]}) == {"ec2": {
+        "instance": {"ec2:MetadataHttpTokens": {"member": "MetadataOptions.HttpTokens"}},
+        "placement-group": {"ec2:PlacementGroupStrategy": {"member": "Strategy"}}}}
 
 
 def test_a_ram_key_of_a_thing_with_the_specified_name_reads_the_member_documented_as_its_name(monkeypatch, tmp_path):
@@ -4199,6 +4265,7 @@ def test_the_vendored_table_reads_the_keys_the_rows_say_what_they_hold():
     assert keys["ec2"]["volume"]["ec2:VolumeIops"] == {"member": "Iops"}
     assert keys["ec2"]["volume"]["ec2:VolumeThroughput"] == {"member": "Throughput"}
     assert keys["ec2"]["placement-group"]["ec2:PlacementGroupStrategy"] == {"member": "Strategy"}
+    assert keys["ec2"]["instance"]["ec2:MetadataHttpTokens"] == {"member": "MetadataOptions.HttpTokens"}
     assert keys["ec2"]["reserved-instances"]["ec2:ReservedInstancesOfferingType"] == {"member": "OfferingType"}
     assert keys["ec2"]["vpc"]["ec2:Tenancy"] == {"member": "InstanceTenancy"}
     assert keys["ec2"]["security-group"]["ec2:SecurityGroupID"] == {"member": "GroupId"}
@@ -4442,6 +4509,20 @@ def test_mixed_json_targets_keep_the_named_document_and_derive_disjoint_prefixes
         r.patterned_id_prefixes({"ssm": ssm}, formats, NODE_ACTIONS)
 
 
+def test_an_association_of_one_node_names_it_by_the_instance_id_with_each_types_prefix():
+    models, prefixes = {"ssm": node_model()}, {"instance": "i-", "managed-instance": "mi-"}
+    node = {"types": ["instance", "managed-instance"], "through": "InstanceId", "prefixes": prefixes}
+    assert r.with_node_ids([], "ssm:CreateAssociation", list(NODE_FORMATS), prefixes, models) == [node]
+    # Not where the reference lets the action act on one of the two alone.
+    assert r.with_node_ids([], "ssm:CreateAssociation", ["document", "instance"], prefixes, models) == []
+    # Nor for a member whose id shape takes one type's ids alone.
+    assert r.with_node_ids([], "ssm:DeregisterManagedInstance", ["managed-instance"], prefixes, models) == []
+    table = json.loads(r.OUTPUT.read_text())["operations"]
+    for operation in ("CreateAssociation", "DescribeInstanceAssociationsStatus",
+                      "DescribeEffectiveInstanceAssociations", "DescribeInstancePatches", "UpdateAssociationStatus"):
+        assert {**node, "apis": ["json/2014-11-06"]} in table["ssm:" + operation]["resources"]
+
+
 def test_send_command_checks_the_instances_it_names_beside_its_document():
     entry = json.loads(r.OUTPUT.read_text())["operations"]["ssm:SendCommand"]
     assert entry["targets"] == {"member": "InstanceIds[]", "query": "InstanceIds",
@@ -4618,6 +4699,18 @@ DOCUMENTED = {"pipeline": "arn:${Partition}:svc:${Region}:${Account}:pipeline/${
               "trail": "arn:${Partition}:svc:${Region}:${Account}:trail/${TrailName}",
               "dashboard": "arn:${Partition}:svc:${Region}:${Account}:dashboard/${DashboardName}"}
 
+
+def test_a_member_documented_as_not_supported_names_nothing_beside_the_one_that_does():
+    groups = {"security-group": "arn:${Partition}:svc:${Region}:${Account}:security-group/${SecurityGroupId}"}
+    built = documented("StartLaunch", {"Spec": ("Spec", "The launch specification.")})
+    built["shapes"]["Spec"] = {"type": "structure", "members": {
+        "SecurityGroupIds": {"shape": "Strings", "documentation": "<p>The IDs of the security groups.</p>"},
+        "SecurityGroups": {"shape": "Strings", "documentation": "<p>Not supported.</p>"}}}
+    assert r.with_documented("svc:StartLaunch", ["security-group"], groups, {"svc": built}, []) == [
+        {"type": "security-group", "fill": {"SecurityGroupId": "Spec.SecurityGroupIds[]"}}]
+    # Without it, the two members named for the type are two candidates, and neither is read.
+    built["shapes"]["Spec"]["members"]["SecurityGroups"]["documentation"] = "<p>The security groups.</p>"
+    assert r.with_documented("svc:StartLaunch", ["security-group"], groups, {"svc": built}, []) == []
 
 def test_a_member_whose_documentation_names_the_type_fills_it_or_is_found_by_its_service():
     starts = {"svc": documented("StartPipelineExecution", {"name": ("String", "The name of the pipeline to start.")})}
@@ -4849,6 +4942,30 @@ def test_a_resource_one_optional_member_qualifies_is_named_only_when_the_request
     assert r.with_optional_qualifier(resources, {"ClusterIdentifier", "DbName"}) == [
         dict(resources[0], unless={"DbName": [None]}), resources[1]]
     assert r.with_optional_qualifier(resources, {"ClusterIdentifier"}) == resources
+
+
+def test_an_id_the_service_makes_for_a_request_leaving_it_out_is_open():
+    # Amplify's StartJob retries the job of its jobId, or starts a new one, which its response names.
+    text = {"shape": "String"}
+    models = {"amplify": {"operations": {"StartJob": {"input": {"shape": "In"}, "output": {"shape": "Out"}}},
+                          "shapes": {
+        "String": {"type": "string"}, "In": {"type": "structure", "members": {"jobId": text, "branchName": text}},
+        "Out": {"type": "structure", "members": {"jobSummary": {"shape": "Job"}}},
+        "Job": {"type": "structure", "members": {"jobId": text}}}}}
+    answered = r.answered_members(models, "StartJob")
+    assert answered == {"jobId"}
+    job = {"type": "jobs", "fill": {"BranchName": "branchName", "JobId": "jobId"}}
+    assert r.with_optional_qualifier([job], {"jobId"}, answered) == [
+        {"type": "jobs", "fill": {"BranchName": "branchName"}, "when": {"jobId": [None]}},
+        dict(job, unless={"jobId": [None]})]
+    # Not where the response does not answer it, nor beside another resource, nor for what is no id of the type.
+    assert r.with_optional_qualifier([job], {"jobId"}) == [dict(job, unless={"jobId": [None]})]
+    branch = {"type": "branches", "fill": {"BranchName": "branchName"}}
+    assert r.with_optional_qualifier([job, branch], {"jobId"}, answered) == [
+        dict(job, unless={"jobId": [None]}), branch]
+    package = {"type": "package", "fill": {"PackageName": "package", "PackageNamespace": "namespace"}}
+    assert r.with_optional_qualifier([package], {"namespace"}, {"namespace"}) == [
+        dict(package, unless={"namespace": [None]})]
 
 
 CLUSTERS = {"cluster": "arn:${Partition}:svc:${Region}:${Account}:cluster/${ClusterName}",
@@ -7226,6 +7343,8 @@ def test_the_vendored_ec2_examples_give_tag_calls_the_endpoint_prefix_and_leave_
         r.id_targets("ec2:DeleteVpcEndpoints", ["vpc-endpoint"], formats, models, known)
 
 
+SSM_NODE_PREFIXES = {"instance": "i-", "managed-instance": "mi-"}
+SSM_SESSION_TARGET = {"types": ["instance", "managed-instance"], "through": "Target", "prefixes": SSM_NODE_PREFIXES}
 SSM_SESSION_FORMATS = {
     "document": "arn:${Partition}:ssm:${Region}:${Account}:document/${DocumentName}",
     "instance": "arn:${Partition}:ec2:${Region}:${Account}:instance/${InstanceId}",
@@ -7256,18 +7375,27 @@ def session_models() -> dict[str, dict]:
 def test_start_session_names_both_the_document_and_ec2_target(session_models: dict[str, dict]) -> None:
     operation = "ssm:StartSession"
     upstream = {"action": operation, "types": list(SSM_SESSION_FORMATS)}
-    assert r.entry_for(operation, upstream, SSM_SESSION_FORMATS, session_models, {})["resources"] == [
+    assert r.entry_for(operation, upstream, SSM_SESSION_FORMATS, session_models,
+                       SSM_NODE_PREFIXES)["resources"] == [
         {"type": "document", "fill": {"DocumentName": "DocumentName"}, "defaults": {"DocumentName": "document"}},
-        {"types": ["instance"], "through": "Target"},
+        SSM_SESSION_TARGET,
     ]
 
 
-def test_connection_status_names_only_the_ec2_target(session_models: dict[str, dict]) -> None:
+def test_connection_status_names_the_node_its_target_ids(session_models: dict[str, dict]) -> None:
     operation = "ssm:GetConnectionStatus"
     upstream = {"action": operation, "types": ["instance", "managed-instance", "task"]}
-    assert r.entry_for(operation, upstream, SSM_SESSION_FORMATS, session_models, {})["resources"] == [
-        {"types": ["instance"], "through": "Target"},
-    ]
+    assert r.entry_for(operation, upstream, SSM_SESSION_FORMATS, session_models,
+                       SSM_NODE_PREFIXES)["resources"] == [SSM_SESSION_TARGET]
+
+
+def test_a_session_target_needs_the_id_prefixes_the_guide_tells_nodes_apart_by(
+        session_models: dict[str, dict]) -> None:
+    operation = "ssm:GetConnectionStatus"
+    upstream = {"action": operation, "types": ["instance", "managed-instance", "task"]}
+    for prefixes in ({"instance": "i-"}, {"instance": "i-", "managed-instance": "hy-"}, {}):
+        with pytest.raises(ValueError, match="not the guide's"):
+            r.entry_for(operation, upstream, SSM_SESSION_FORMATS, session_models, prefixes)
 
 
 def test_session_evidence_does_not_apply_to_another_ssm_target(session_models: dict[str, dict]) -> None:
@@ -7298,7 +7426,7 @@ def test_start_session_requires_an_account_owned_default_in_the_policy(session_m
     with pytest.raises(ValueError, match="no account-owned default document"):
         r.session_permissions([{"type": "document", "fill": {"DocumentName": "DocumentName"}}],
                               operation, source, list(SSM_SESSION_FORMATS),
-                              SSM_SESSION_FORMATS, session_models)
+                              SSM_SESSION_FORMATS, session_models, SSM_NODE_PREFIXES)
 
 
 def created_model(operation: str, request: dict[str, str], output: str, answered: dict[str, str]) -> dict:
@@ -10083,3 +10211,21 @@ def test_each_operation_read_in_its_functions_account_has_a_test_of_its_handler_
 
 def test_no_two_operations_share_a_foreign_arn_pin():
     assert len(set(FOREIGN_ARN_PINS.values())) == len(FOREIGN_ARN_PINS)
+
+
+@pytest.mark.parametrize("route, types, expected", [
+    ("/backend/{appId}/auth/{environment}/details", ["auth", "backend", "environment"],
+     [{"type": "auth", "fill": {"AppId": "AppId"}}]),
+    ("/backend/{appId}/job/{environment}/{jobId}", ["backend", "job"], [{"type": "job", "fill": {"AppId": "AppId"}}]),
+    ("/backend/{appId}/details", ["backend", "environment"], [{"type": "backend", "fill": {"AppId": "AppId"}}]),
+    ("/backend/{jobId}/details", ["backend"], None),
+    ("/other/{appId}/auth", ["auth", "backend"], None),
+])
+def test_an_operation_acts_on_the_type_whose_path_its_route_follows_furthest(route, types, expected):
+    formats = {kind: "arn:${Partition}:ab:${Region}:${Account}:/backend/${AppId}/" + path for kind, path in
+               {"auth": "auth/*", "backend": "*", "environment": "environments/*", "job": "job/*"}.items()}
+    members = {"AppId": {"shape": "S", "location": "uri", "locationName": "appId"},
+               "JobId": {"shape": "S", "location": "uri", "locationName": "jobId"}}
+    models = {"ab": {"operations": {"Get": {"http": {"requestUri": route}, "input": {"shape": "In"}}},
+                     "shapes": {"In": {"type": "structure", "members": members}, "S": {"type": "string"}}}}
+    assert r.routed_resource(models, "Get", types, formats) == expected

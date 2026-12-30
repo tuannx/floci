@@ -8,8 +8,12 @@ must carry each member the action's request requires, named as the Java SDK v2 n
 
 A service's name is its model's `metadata.serviceId` with every character that is not a letter or a digit dropped,
 lower-cased, a leading `amazon` or `aws` dropped, and a trailing `service` dropped when something is left. An action's
-name is its operation's with the first letter lower-cased, and a required member's its botocore name with the first
-letter upper-cased, in the order of the input shape's `required` list.
+name is its operation's with the first letter lower-cased.
+
+A required member has the name the AWS SDK for Java gives it. The first letter is upper-cased, and of the capitals that
+open a name only the first and the one that starts the next word are kept. A name that is a word of Java or a method of
+every SDK class ends in `Value`, and `RENAMED` gives the members a service's SDK renames. The members are in the order
+of the input shape's `required` list. A payload the SDK streams is added at the end where the model does not require it.
 
 The document also gives each service's IAM namespace, its model's signing name (`signingName`, else `endpointPrefix`)
 through the `scopeNamespaces` of src/main/resources/aws/iam-authorized-actions.json, and what the service answers a
@@ -48,6 +52,7 @@ from pathlib import Path
 from regen_partitions import latest_version, resolve_botocore_data, strip_source
 from regen_query_services import load_model
 from regen_rest_routes import access_denied_error
+from vendored_sources import member_lines
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = REPO_ROOT / "src/main/resources/aws/eventbridgev2-universal-targets.json"
@@ -61,8 +66,9 @@ IAM_ACTIONS = REPO_ROOT / "src/main/resources/aws/iam-authorized-actions.json"
 #
 # An entry is admitted only when it is needed and cited. Needed: a code is refused for a service whose model has an
 # exception shape of the code (AccessDenied, AccessDeniedException, AuthorizationError), which the generator reads;
-# a spelling is refused when the plain `namespace:Operation` form is what the service writes, and for a service with
-# no code. Cited: the evidence holds an https:// link to the measurement.
+# a status is refused when it is the 400 a measured code gets; a spelling is refused when the plain
+# `namespace:Operation` form is what the service writes, and for a service with no code. Cited: the evidence holds an
+# https:// link to the measurement.
 # ---------------------------------------------------------------------------------------------------------------------
 _DLQ_EVIDENCE = (
     "the ERROR_CODE of EventBridge Scheduler's dead-letter queue message, measured on 2026-12-19 in us-east-1 with a "
@@ -79,6 +85,11 @@ MEASURED_CODES = {
     "firehose": ("AccessDeniedException", (
         "the ERROR_CODE of EventBridge Scheduler's dead-letter queue message, measured on 2026-12-27 in us-east-1 with a "
         "role not allowed firehose:PutRecord, https://github.com/floci-io/floci/pull/12357 (Firehose stream target)")),
+}
+MEASURED_STATUSES = {
+    "sqs": (403, (
+        "8 JSON actions called as a role without policies, measured on 2026-12-28 in us-east-1, "
+        "https://github.com/floci-io/floci/pull/12857")),
 }
 MEASURED_SPELLINGS = {
     "sns": ("SNS:TagResource", _DLQ_EVIDENCE.format("sns:tagResource target, and SNS:Publish for sns:publish)")),
@@ -226,9 +237,10 @@ def require_cited(kind: str, name: str, evidence: str) -> None:
 
 
 def access_denied(models: dict[str, dict], namespaces: dict[str, str], measured_codes: dict[str, tuple[str, str]],
+                  measured_statuses: dict[str, tuple[int, str]],
                   measured_spellings: dict[str, tuple[str, str]]) -> dict[str, dict]:
-    """What each service answers a refused caller: the model's exception, else the measured code, then the measured
-    spelling of the action."""
+    """What each service answers a refused caller: the model's exception, else the measured code and status, then the
+    measured spelling of the action."""
     result: dict[str, dict] = {}
     for name in sorted(namespaces):
         modeled = access_denied_error(models[name])
@@ -241,6 +253,13 @@ def access_denied(models: dict[str, dict], namespaces: dict[str, str], measured_
             raise SystemExit(f"error: the measured code of {name} is not needed, its model has {result[name]['code']}")
         require_cited("code", name, evidence)
         result[name] = {"code": code, "status": 400}
+    for name, (status, evidence) in sorted(measured_statuses.items()):
+        if name not in measured_codes:
+            raise SystemExit(f"error: the measured status of {name} is for a service with no measured code")
+        if status == 400:
+            raise SystemExit(f"error: the measured status of {name} is not needed, it is 400")
+        require_cited("status", name, evidence)
+        result[name]["status"] = status
     for name, (written, evidence) in sorted(measured_spellings.items()):
         if name not in result:
             raise SystemExit(f"error: the measured spelling of {name} is for a service with no access denied code")
@@ -319,10 +338,10 @@ def resolve_dead_letter(models: dict[str, dict], templated: dict, scope_namespac
 
 
 def build(models: dict[str, dict], source: dict, provenance: str, scope_namespaces: dict[str, str],
-          measured_codes: dict[str, tuple[str, str]], measured_spellings: dict[str, tuple[str, str]],
-          templated: dict[str, list[str]], unsupported_prefixes: list[str],
-          measured_unsupported: dict[str, tuple[str, str]], parameters: dict[str, dict[str, str]],
-          dead_letter: str) -> dict:
+          measured_codes: dict[str, tuple[str, str]], measured_statuses: dict[str, tuple[int, str]],
+          measured_spellings: dict[str, tuple[str, str]], templated: dict[str, list[str]],
+          unsupported_prefixes: list[str], measured_unsupported: dict[str, tuple[str, str]],
+          parameters: dict[str, dict[str, str]], dead_letter: str) -> dict:
     """The vendored document from each service's model, by the name Step Functions gives it, and the source read from
     the Step Functions Developer Guide."""
     unsupported = source["unsupportedOperations"]
@@ -349,7 +368,7 @@ def build(models: dict[str, dict], source: dict, provenance: str, scope_namespac
         "schedulerUnsupported": scheduler_unsupported(services, unsupported_prefixes, measured_unsupported),
         "services": services,
         "namespaces": namespaces,
-        "accessDenied": access_denied(models, namespaces, measured_codes, measured_spellings),
+        "accessDenied": access_denied(models, namespaces, measured_codes, measured_statuses, measured_spellings),
         "templatedTargets": templated,
         "templatedParameters": parameters,
         "deadLetter": dead_letter,
@@ -369,8 +388,7 @@ def render(doc: dict) -> str:
     services = doc["services"]
     for index, (name, actions) in enumerate(services.items()):
         lines.append(f"  {json.dumps(name)}: {{")
-        entries = [f"   {json.dumps(action)}: {json.dumps(members)}" for action, members in actions.items()]
-        lines.append(",\n".join(entries))
+        lines += member_lines(actions, "   ")
         lines.append("  }" + ("," if index < len(services) - 1 else ""))
     lines.append(" },")
     for key in ("namespaces", "accessDenied", "templatedTargets", "templatedParameters"):
@@ -401,8 +419,9 @@ def main(argv: list[str] | None = None) -> int:
     for note in notes:
         print(note)
     dead_letter = resolve_dead_letter(models, scheduler, scope_namespaces)
-    fresh = render(build(models, source, provenance, scope_namespaces, MEASURED_CODES, MEASURED_SPELLINGS,
-                         templated, json.loads(UNSUPPORTED_SOURCE.read_text(encoding="utf-8"))["prefixes"],
+    fresh = render(build(models, source, provenance, scope_namespaces, MEASURED_CODES, MEASURED_STATUSES,
+                         MEASURED_SPELLINGS, templated,
+                         json.loads(UNSUPPORTED_SOURCE.read_text(encoding="utf-8"))["prefixes"],
                          MEASURED_SCHEDULER_UNSUPPORTED, parameters, dead_letter))
 
     if args.check:

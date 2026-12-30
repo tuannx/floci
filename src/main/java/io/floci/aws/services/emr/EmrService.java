@@ -527,9 +527,9 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
         this.livyServers = new ClusterServers(EmrLivy.APPLICATION, "livy", "/version", this::withLivy,
                 this::livyLaunch, this::livyTls);
         this.zeppelinServers = new ClusterServers(EmrZeppelin.APPLICATION, "zeppelin", EmrZeppelin.PROBE_PATH,
-                this::withZeppelin, this::zeppelinLaunch);
+                this::withZeppelin, this::zeppelinLaunch, this::zeppelinHttps);
         this.oozieServers = new ClusterServers(EmrOozie.APPLICATION, "oozie", EmrOozie.PROBE_PATH, this::withOozie,
-                this::oozieLaunch);
+                this::oozieLaunch, this::oozieHttps);
         this.hiveServers = new ClusterServers(EmrHiveServer2.APPLICATION, "hiveserver2", null,
                 this::withHiveServer2, this::hiveServerLaunch);
         this.iamEnforced = config.services().iam().enforcementEnabled();
@@ -1581,15 +1581,15 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     // with YARN (withLivy), whose primary node, which the server runs on, holds the certificate files, whose key store
     // it serves with, and its in-transit encryption has PEM certificates, from emr-7.4.0.
     private boolean livyTls(EmrCluster cluster) {
-        return withLivy(cluster) && cluster.getTlsCertificates() != null
-                && releaseAtLeast(cluster.getReleaseLabel(), 7, 4, 0);
+        return withLivy(cluster) && pemTlsFrom(cluster, 7, 4, 0);
     }
 
     /**
      * The cluster of that id, whichever account and Region holds it, as the host of its Zeppelin server names it
-     * ({@link EmrZeppelinRoutes}), at the port its {@code zeppelin-env} or {@code zeppelin-site} names, refused with
-     * IAM enforcement on ({@link EmrZeppelin#SERVER_REFUSED}), and, while it runs, where its server has ended, saying
-     * how; empty where there is none, or it runs no Zeppelin of Floci's.
+     * ({@link EmrZeppelinRoutes}), at the port its {@code zeppelin-env} or {@code zeppelin-site} names, over HTTPS
+     * where it serves it ({@link #zeppelinHttps}), refused with IAM enforcement on ({@link
+     * EmrZeppelin#SERVER_REFUSED}), and, while it runs, where its server has ended, saying how; empty where there is
+     * none, or it runs no Zeppelin of Floci's.
      */
     Optional<EmrClusterHostRoutes.HostedCluster> zeppelinCluster(String clusterId) {
         return zeppelinServers.hostedCluster(clusterId, EmrZeppelin.SERVER_REFUSED, this::zeppelinPort);
@@ -1617,18 +1617,34 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
     // What runs the cluster's Zeppelin server, as its primary node's configurations say.
     private ServerLaunch zeppelinLaunch(EmrCluster cluster) {
         String configurations = primaryConfigurations(cluster);
-        Map<String, String> zeppelinEnv = EmrSparkSteps.zeppelinEnvironment(configurations, SNAPSHOT_MAPPER);
-        Map<String, String> zeppelinSite = EmrSparkSteps.zeppelinSite(configurations, SNAPSHOT_MAPPER);
         return new ServerLaunch(List.of(EmrZeppelin.COMMAND_FOLDER + "/" + EmrZeppelin.COMMAND_NAME),
                 EmrZeppelin.environment(EmrSparkSteps.sparkEnvironment(configurations, SNAPSHOT_MAPPER),
-                        zeppelinEnv, zeppelinSite), EmrZeppelin.port(zeppelinEnv, zeppelinSite));
+                        EmrSparkSteps.zeppelinEnvironment(configurations, SNAPSHOT_MAPPER),
+                        EmrSparkSteps.zeppelinSite(configurations, SNAPSHOT_MAPPER), zeppelinTls(cluster)),
+                zeppelinPort(cluster));
+    }
+
+    // Whether a cluster's Zeppelin server gets Floci's HTTPS settings (EmrZeppelin.TLS_SITE): it runs Floci's Zeppelin,
+    // on a cluster with YARN (withZeppelin), whose primary node, which the server runs on, holds the certificate files,
+    // whose key store it serves with, and its in-transit encryption has PEM certificates, from emr-7.3.0.
+    private boolean zeppelinTls(EmrCluster cluster) {
+        return withZeppelin(cluster) && pemTlsFrom(cluster, 7, 3, 0);
+    }
+
+    // Whether a cluster's Zeppelin server serves HTTPS, as its host and its readiness probe reach it: Floci's settings
+    // (zeppelinTls), or the cluster's zeppelin-env or zeppelin-site, say so (EmrZeppelin#https).
+    private boolean zeppelinHttps(EmrCluster cluster) {
+        String configurations = primaryConfigurations(cluster);
+        return withZeppelin(cluster) && EmrZeppelin.https(zeppelinTls(cluster),
+                EmrSparkSteps.zeppelinEnvironment(configurations, SNAPSHOT_MAPPER),
+                EmrSparkSteps.zeppelinSite(configurations, SNAPSHOT_MAPPER));
     }
 
     /**
      * The cluster of that id, whichever account and Region holds it, as the host of its Oozie server names it
-     * ({@link EmrOozieRoutes}), at the port its {@code oozie-site} names, refused with IAM enforcement on ({@link
-     * EmrOozie#SERVER_REFUSED}), and, while it runs, where its server has ended, saying how; empty where there is
-     * none, or it runs no Oozie of Floci's.
+     * ({@link EmrOozieRoutes}), at the port its {@code oozie-site} names, over HTTPS where it serves it ({@link
+     * #oozieHttps}), refused with IAM enforcement on ({@link EmrOozie#SERVER_REFUSED}), and, while it runs, where its
+     * server has ended, saying how; empty where there is none, or it runs no Oozie of Floci's.
      */
     Optional<EmrClusterHostRoutes.HostedCluster> oozieCluster(String clusterId) {
         return oozieServers.hostedCluster(clusterId, EmrOozie.SERVER_REFUSED, this::ooziePort);
@@ -1663,8 +1679,22 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
         return new ServerLaunch(List.of(EmrOozie.COMMAND_FOLDER + "/" + EmrOozie.COMMAND_NAME),
                 EmrOozie.environment(EmrSparkSteps.sparkEnvironment(configurations, SNAPSHOT_MAPPER),
                         EmrSparkSteps.oozieEnvironment(configurations, SNAPSHOT_MAPPER), oozieSite,
-                        cluster.getReleaseLabel(), masterPrivateDnsName(cluster)),
-                EmrOozie.port(oozieSite));
+                        cluster.getReleaseLabel(), masterPrivateDnsName(cluster), oozieTls(cluster)),
+                ooziePort(cluster));
+    }
+
+    // Whether a cluster's Oozie server gets Floci's HTTPS settings (EmrOozie.TLS_SITE): it runs Floci's Oozie, on a
+    // cluster with YARN (withOozie), whose primary node, which the server runs on, holds the certificate files, whose
+    // key store it serves with, and its in-transit encryption has PEM certificates, from emr-7.3.0.
+    private boolean oozieTls(EmrCluster cluster) {
+        return withOozie(cluster) && pemTlsFrom(cluster, 7, 3, 0);
+    }
+
+    // Whether a cluster's Oozie server serves HTTPS, as its host, its readiness probe and Hue's Oozie editor reach it:
+    // Floci's settings (oozieTls), or the cluster's oozie-site, say so (EmrOozie#https).
+    private boolean oozieHttps(EmrCluster cluster) {
+        return withOozie(cluster) && EmrOozie.https(oozieTls(cluster),
+                EmrSparkSteps.oozieSite(primaryConfigurations(cluster), SNAPSHOT_MAPPER));
     }
 
     /**
@@ -3706,10 +3736,8 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
      */
     public PaginatedResult<String> listReleaseLabels(String prefix, String application, String nextToken,
                                                      Integer maxResults) {
-        if (maxResults != null && (maxResults < 1 || maxResults > MAX_RESULTS)) {
-            throw new AwsException("InvalidRequestException",
-                    "MaxResults must be between 1 and " + MAX_RESULTS + ".", 400);
-        }
+        int limit = Pagination.validatePageSize(maxResults, MAX_RESULTS, MAX_RESULTS,
+                "InvalidRequestException", "MaxResults must be between 1 and " + MAX_RESULTS + ".");
         String appName = null;
         String appVersion = null;
         if (application != null && !application.isBlank()) {
@@ -3726,7 +3754,7 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
                 .map(EmrReleaseCatalog.Release::label)
                 .toList();
         String namespace = "ListReleaseLabels|" + Objects.toString(prefix, "") + "|" + Objects.toString(application, "");
-        return Pagination.paginate(labels, positionIn(labels), maxResults != null ? maxResults : MAX_RESULTS,
+        return Pagination.paginate(labels, positionIn(labels), limit,
                 nextToken, namespace, EmrService::invalidToken);
     }
 
@@ -4339,6 +4367,12 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
         int[] label = {Integer.parseInt(version.group(1)), Integer.parseInt(version.group(2)),
                 Integer.parseInt(version.group(3))};
         return Arrays.compare(label, new int[]{major, minor, patch}) >= 0;
+    }
+
+    // Whether a cluster's in-transit encryption has PEM certificates, which its nodes then hold, and its release is
+    // major.minor.patch or later, the release from which EMR serves an application's endpoint over TLS with them.
+    private static boolean pemTlsFrom(EmrCluster cluster, int major, int minor, int patch) {
+        return cluster.getTlsCertificates() != null && releaseAtLeast(cluster.getReleaseLabel(), major, minor, patch);
     }
 
     // Why a cluster gets no instance group or fleet of the other kind: "The configuration option you choose applies to
@@ -5498,7 +5532,7 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
                 .orElseThrow();
         return new ClusterStorage.Hue(EmrHue.image(hueImage, version), hueMemoryMb, EmrHue.port(ini),
                 hueTls(cluster), EmrHue.clusterIni(ini), livyPort(cluster), livyTls(cluster), ooziePort(cluster),
-                hiveServerPort(cluster), hiveServerTls(cluster), EmrHue.hiveConf(ini),
+                oozieHttps(cluster), hiveServerPort(cluster), hiveServerTls(cluster), EmrHue.hiveConf(ini),
                 instanceProfileRole(cluster, regionResolver.getAccountId()));
     }
 
@@ -5797,8 +5831,7 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
                 .withTls(tlsOf(cluster, primaryConfigurations(cluster)))
                 .withServerPorts(serverPorts(cluster))
                 .withSparkHistoryHttps(sparkHistoryHttps(cluster))
-                .withTezUiHttps(tezUi && cluster.getTlsCertificates() != null
-                        && releaseAtLeast(cluster.getReleaseLabel(), 7, 3, 0));
+                .withTezUiHttps(tezUi && pemTlsFrom(cluster, 7, 3, 0));
     }
 
     // Whether a cluster runs a Spark History Server that serves HTTPS: it has Spark and certificates, and its primary
@@ -5829,17 +5862,19 @@ public class EmrService implements Resettable, StoredResourceArns, ContainerTear
                 : 0;
     }
 
-    // The port of a cluster's Zeppelin server, 0 where it runs none.
+    // The port of a cluster's Zeppelin server, its HTTPS one where it serves HTTPS (EmrZeppelin#port), 0 where it runs
+    // none.
     private int zeppelinPort(EmrCluster cluster) {
         String configurations = primaryConfigurations(cluster);
-        return withZeppelin(cluster) ? EmrZeppelin.port(EmrSparkSteps.zeppelinEnvironment(configurations,
-                SNAPSHOT_MAPPER), EmrSparkSteps.zeppelinSite(configurations, SNAPSHOT_MAPPER)) : 0;
+        return withZeppelin(cluster) ? EmrZeppelin.port(zeppelinTls(cluster), EmrSparkSteps.zeppelinEnvironment(
+                configurations, SNAPSHOT_MAPPER), EmrSparkSteps.zeppelinSite(configurations, SNAPSHOT_MAPPER)) : 0;
     }
 
-    // The port of a cluster's Oozie server, 0 where it runs none.
+    // The port of a cluster's Oozie server's web services API, its HTTPS one where it serves HTTPS
+    // (EmrOozie#clientPort), 0 where it runs none.
     private int ooziePort(EmrCluster cluster) {
-        return withOozie(cluster) ? EmrOozie.port(EmrSparkSteps.oozieSite(primaryConfigurations(cluster),
-                SNAPSHOT_MAPPER)) : 0;
+        return withOozie(cluster) ? EmrOozie.clientPort(oozieTls(cluster), EmrSparkSteps.oozieSite(
+                primaryConfigurations(cluster), SNAPSHOT_MAPPER)) : 0;
     }
 
     // The port of a cluster's HiveServer2, 0 where it runs none.

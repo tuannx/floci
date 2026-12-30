@@ -64,6 +64,7 @@ import java.util.TreeMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -139,7 +140,7 @@ public class IamConditionContextResolver {
     private final Instance<IamService> iamService;
     private final Instance<LambdaWebService> lambdaWebService;
     private final Instance<RequestConditionSpelling> requestConditionSpellings;
-    private final Instance<StoredResourceArns> storedResourceArns;
+    private final StoredResourceArnsByNamespace arnProviders;
     private final Instance<TaggingStoreTags> taggingStore;
     private final RequestContext requestContext;
     private final RegionResolver regionResolver;
@@ -191,7 +192,7 @@ public class IamConditionContextResolver {
         this.iamService = iamService;
         this.lambdaWebService = lambdaWebService;
         this.requestConditionSpellings = requestConditionSpellings;
-        this.storedResourceArns = storedResourceArns;
+        this.arnProviders = new StoredResourceArnsByNamespace(storedResourceArns);
         this.taggingStore = taggingStore;
         this.requestContext = requestContext;
         this.regionResolver = regionResolver;
@@ -220,7 +221,7 @@ public class IamConditionContextResolver {
         String namespace = AwsArnUtils.parse(resource).service();
         Map<String, List<String>> types = RequestResourceMembers.table().resourceTagKeys()
                 .getOrDefault(namespace, Map.of());
-        StoredResourceArns stored = types.isEmpty() ? null : storedResourceArns(namespace);
+        StoredResourceArns stored = types.isEmpty() ? null : arnProviders.find(namespace);
         if (stored == null) {
             return null;
         }
@@ -375,7 +376,7 @@ public class IamConditionContextResolver {
                 .filter(key -> key.key().startsWith(namespace + ":")).toList();
         Map<String, String> containers = containerKeys(resource);
         StoredResourceArns stored = keys.isEmpty() && recordKeys.isEmpty() && elapsed.isEmpty()
-                ? null : storedResourceArns(namespace);
+                ? null : arnProviders.find(namespace);
         if (stored == null && containers.isEmpty()) {
             return null;
         }
@@ -583,7 +584,7 @@ public class IamConditionContextResolver {
         if (alike.isPresent() || splits.size() < 2) {
             return alike;
         }
-        StoredResourceArns stored = storedResourceArns(AwsArnUtils.parse(arn).service());
+        StoredResourceArns stored = arnProviders.find(AwsArnUtils.parse(arn).service());
         if (stored == null) {
             return Optional.empty();
         }
@@ -720,7 +721,7 @@ public class IamConditionContextResolver {
         if (copies.isEmpty()) {
             return List.of(own);
         }
-        StoredResourceArns owner = storedResourceArns(arn.service());
+        StoredResourceArns owner = arnProviders.find(arn.service());
         // A set, as a service that keeps its own tags in the tagging store gives the same keys twice.
         Set<Map<String, List<String>>> contexts = new LinkedHashSet<>();
         contexts.add(own);
@@ -813,19 +814,6 @@ public class IamConditionContextResolver {
             }
         }
         return fittedType;
-    }
-
-    /** The registered finder of the namespace's stored resources; null when there is none. */
-    private StoredResourceArns storedResourceArns(String namespace) {
-        if (storedResourceArns == null || storedResourceArns.isUnsatisfied()) {
-            return null;
-        }
-        for (StoredResourceArns stored : storedResourceArns) {
-            if (namespace.equals(stored.namespace())) {
-                return stored;
-            }
-        }
-        return null;
     }
 
     /**
@@ -1070,6 +1058,14 @@ public class IamConditionContextResolver {
      */
     public static Map<String, List<String>> requestTagKeys(Map<String, String> tags) {
         return tags == null || tags.isEmpty() ? Map.of() : TagOnCreate.requestTagContext(tags);
+    }
+
+    /**
+     * The keys of the tags a request removes as the key it carries them as, {@code aws:TagKeys}, as
+     * {@link #requestTagKeys} writes the keys of those it passes. Empty for no keys.
+     */
+    public static Map<String, List<String>> removedTagKeys(Collection<String> keys) {
+        return keys == null || keys.isEmpty() ? Map.of() : TagOnCreate.removedTagContext(keys);
     }
 
     /**
@@ -1383,7 +1379,7 @@ public class IamConditionContextResolver {
         String region = requestRegion();
         Function<RequestResourceMembers.Resource, List<String>> named = resource -> RequestResources.resourceArns(
                 entry, resource, ctx, regionResolver.partitionForRegion(region), region, requestContext.getAccountId(),
-                storedResourceArns(namespace), IamActionRegistry.pathLabels(credentialScope, ctx));
+                arnProviders.find(namespace), IamActionRegistry.pathLabels(credentialScope, ctx));
         // Another service's resource is found by that service in the request's account, as the request names it, and
         // the action's resource named by its ID is the one of that ID in the request's account.
         ValueArns found = new ValueArns((resource, value) -> foundArn(resource, value, region),
@@ -1391,8 +1387,15 @@ public class IamConditionContextResolver {
         String list = RequestConditionKeys.entryList(entry);
         JsonNode entries = list == null || jsonBody == null ? null : jsonBody.path(list);
         if (entries == null || !entries.isArray() || entries.size() < 2) {
-            return requestConditions(entry, member -> formattedValues(entry, member, values), filled, named, found,
-                    spelling, carried);
+            // A member holding blank values alone gives a key taking its source's value none, as a handler reading a
+            // blank as absent takes the source's (a CreateDBInstanceReadReplica with a blank DBInstanceClass).
+            Predicate<String> given = member -> {
+                List<String> held = formattedValues(entry, member, values);
+                return carried.test(member) && (held.isEmpty() || held.stream().anyMatch(value -> !value.isBlank()));
+            };
+            return withSourceValues(entry, requestConditions(entry, member -> formattedValues(entry, member, values),
+                    filled, named, found, spelling, carried), given, member -> formattedValues(entry, member, values),
+                    named, () -> arnProviders.find(namespace));
         }
         // Each entry is authorized on its own, so each is read alone: the first's keys are the request's, the others'
         // are kept for entryContexts.
@@ -1772,6 +1775,15 @@ public class IamConditionContextResolver {
             boolean arns = RequestConditionKeys.takesArns(key);
             for (String member : RequestConditionKeys.members(action, key)) {
                 String shape = RequestConditionKeys.shape(action, member);
+                String property = RequestConditionKeys.propertyName(action, key, member);
+                if (property != null) {
+                    // The key holds the name of the property the request sets, not its value: ec2:Attribute on a
+                    // ModifyVpcAttribute setting EnableDnsSupport.Value is EnableDnsSupport.
+                    if (carried.test(member)) {
+                        addConditions(conditions, key, List.of(property), false, null, null, false);
+                    }
+                    continue;
+                }
                 if (!member.contains(FILLING_STEP)) {
                     Map<String, String> taken = RequestConditionKeys.memberValues(action, key);
                     if (!taken.isEmpty()) {
@@ -1853,6 +1865,73 @@ public class IamConditionContextResolver {
             }
         });
         return conditions.isEmpty() ? null : conditions;
+    }
+
+    /**
+     * {@code conditions} with each key the request for {@code entry} takes from a resource it names where it carries
+     * none of the key's members ({@link RequestConditionKeys#sources}): what the records of the resources the request
+     * names of them ({@code named}) hold in the member the table gives, as their service keeps them
+     * ({@link StoredResourceArns#recordedValues}, of the service {@code provider} gives, asked for only then), or the
+     * key's unset value where those records hold others and leave that member out. A CreateDBInstanceReadReplica naming
+     * no DBInstanceClass holds the class of the instance its SourceDBInstanceIdentifier names as
+     * {@code rds:DatabaseClass}. {@code conditions} as they are where the table gives the request none, and a key stays
+     * absent where no resource it names is held. {@code values} gives what the request holds in a member.
+     */
+    private static Map<String, List<String>> withSourceValues(String entry, Map<String, List<String>> conditions,
+                                                              Predicate<String> carried,
+                                                              Function<String, List<String>> values,
+                                                              Function<RequestResourceMembers.Resource,
+                                                                      List<String>> named,
+                                                              Supplier<StoredResourceArns> provider) {
+        Map<String, RequestConditionKeys.Source> sources = RequestConditionKeys.sources(entry);
+        StoredResourceArns stored = sources.isEmpty() ? null : provider.get();
+        if (stored == null) {
+            return conditions;
+        }
+        Set<String> members = sources.values().stream().map(RequestConditionKeys.Source::member)
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        Map<String, Map<String, List<String>>> records = new HashMap<>();
+        Function<String, Map<String, List<String>>> record = arn -> records.computeIfAbsent(arn,
+                held -> stored.recordedValues(held, members));
+        Map<String, List<String>> result = conditions == null ? new LinkedHashMap<>() : new LinkedHashMap<>(conditions);
+        sources.forEach((key, source) -> {
+            if (!result.containsKey(key) && RequestConditionKeys.members(entry, key).stream().noneMatch(carried)) {
+                List<String> value = sourceValue(source, values, named, record);
+                if (!value.isEmpty()) {
+                    result.put(key, value);
+                }
+            }
+        });
+        return result.isEmpty() ? null : result;
+    }
+
+    /**
+     * What the records of the resources of {@code source} the request names hold in the source's member, or its unset
+     * value where those records hold others and leave it out; nothing where no resource it names is held, or a record
+     * holds the member with no value it knows ({@link StoredResourceArns#recordedValues}). A resource the request names
+     * by its whole ARN, as {@code given} reads its members, is the one at that ARN, which its handler reads ("If the
+     * source DB instance is in a different Amazon Web Services Region from the read replica, specify a valid DB
+     * instance ARN"), and none of those authorization checks beside it in the request's account or Region.
+     */
+    private static List<String> sourceValue(RequestConditionKeys.Source source, Function<String, List<String>> given,
+                                            Function<RequestResourceMembers.Resource, List<String>> named,
+                                            Function<String, Map<String, List<String>>> record) {
+        Set<String> values = new LinkedHashSet<>();
+        boolean leftOut = false;
+        for (RequestResourceMembers.Resource resource : source.resources()) {
+            List<String> arns = named.apply(resource);
+            List<String> asGiven = Stream.concat(Stream.ofNullable(resource.arn()), resource.fill().values().stream())
+                    .flatMap(member -> given.apply(member.path()).stream()).filter(arns::contains).distinct().toList();
+            for (String arn : asGiven.isEmpty() ? arns : asGiven) {
+                Map<String, List<String>> recorded = record.apply(arn);
+                values.addAll(recorded.getOrDefault(source.member(), List.of()));
+                leftOut |= !recorded.isEmpty() && !recorded.containsKey(source.member());
+            }
+        }
+        if (values.isEmpty() && leftOut && source.unset() != null) {
+            return List.of(source.unset());
+        }
+        return List.copyOf(values);
     }
 
     /**
@@ -2015,8 +2094,8 @@ public class IamConditionContextResolver {
         String namespace = action.substring(0, action.indexOf(':'));
         return sentConditions(action, request,
                 resource -> RequestResources.resourceArns(action, resource, request,
-                        regionResolver.partitionForRegion(region), region, accountId, storedResourceArns(namespace)),
-                new ValueArns((resource, value) -> Optional.ofNullable(storedResourceArns(resource.namespace()))
+                        regionResolver.partitionForRegion(region), region, accountId, arnProviders.find(namespace)),
+                new ValueArns((resource, value) -> Optional.ofNullable(arnProviders.find(resource.namespace()))
                         .flatMap(stored -> stored.findNamedByOtherServiceInAccount(resource.type(), value, accountId,
                                 region)),
                         idArns(region, accountId)),
@@ -2110,7 +2189,7 @@ public class IamConditionContextResolver {
         String where = region == null ? requestRegion() : region;
         BiFunction<RequestConditionKeys.FoundResource, String, Optional<String>> found = accountId == null
                 ? (resource, value) -> foundArn(resource, value, where)
-                : (resource, value) -> Optional.ofNullable(storedResourceArns(resource.namespace())).flatMap(stored ->
+                : (resource, value) -> Optional.ofNullable(arnProviders.find(resource.namespace())).flatMap(stored ->
                         stored.findNamedByOtherServiceInAccount(resource.type(), value, accountId, where));
         Map<String, List<String>> held = new LinkedHashMap<>();
         conditions.forEach((key, values) -> {
@@ -2126,7 +2205,7 @@ public class IamConditionContextResolver {
 
     /** The ARN of the caller's resource of the type {@code resource} gives, its service finding it by {@code value}. */
     private Optional<String> foundArn(RequestConditionKeys.FoundResource resource, String value, String region) {
-        return Optional.ofNullable(storedResourceArns(resource.namespace()))
+        return Optional.ofNullable(arnProviders.find(resource.namespace()))
                 .flatMap(stored -> stored.findNamedByOtherService(resource.type(), value, region));
     }
 
@@ -3120,7 +3199,7 @@ public class IamConditionContextResolver {
         } else {
             inherited = new Inherited(RequestResources.inheritance(operation, ctx,
                     regionResolver.partitionForRegion(region), region, accountId,
-                    storedResourceArns(operation.substring(0, operation.indexOf(':')))).orElse(null));
+                    arnProviders.find(operation.substring(0, operation.indexOf(':')))).orElse(null));
             ctx.setProperty(property, inherited);
         }
         Map<String, List<String>> keys = inherited.inheritance() == null ? Map.of()
@@ -3157,7 +3236,7 @@ public class IamConditionContextResolver {
             String namespace = operation.substring(0, operation.indexOf(':'));
             Map<String, Map<String, List<String>>> keys = new LinkedHashMap<>();
             RequestResources.routed(operation, ctx, regionResolver.partitionForRegion(region), region, accountId,
-                            storedResourceArns(namespace), IamActionRegistry.pathLabels(namespace, ctx))
+                            arnProviders.find(namespace), IamActionRegistry.pathLabels(namespace, ctx))
                     .forEach(reached -> keys.put(reached.resource(), reached.keys()));
             routed = new Routed(Map.copyOf(keys));
             ctx.setProperty(property, routed);
@@ -3187,7 +3266,7 @@ public class IamConditionContextResolver {
         if (accessPoint == null) {
             return;
         }
-        StoredResourceArns stored = storedResourceArns(AwsArnUtils.parse(accessPoint).service());
+        StoredResourceArns stored = arnProviders.find(AwsArnUtils.parse(accessPoint).service());
         Map<String, List<String>> keys = AccessPointRequests.keys(operation, accessPoint,
                 (arn, members) -> stored == null ? Map.of() : stored.recordedValues(arn, members),
                 member -> specifies(ctx, member));
@@ -3295,7 +3374,7 @@ public class IamConditionContextResolver {
                                                              Map<String, String> form,
                                                              List<Map<String, List<String>>> contexts) {
         return withMade(scope, action, resource, region, accountId, type -> {
-            StoredResourceArns stored = storedResourceArns("ec2");
+            StoredResourceArns stored = arnProviders.find("ec2");
             return stored == null ? List.of() : stored.made(action, type, form, region);
         }, contexts);
     }
@@ -3360,7 +3439,8 @@ public class IamConditionContextResolver {
             ownId(variables, filling).flatMap(id -> ec2Service.get()
                             .heldAccount(filling.getOrDefault("Region", region), spec.arn(), id))
                     .ifPresent(holder -> filling.put("Account", holder));
-            String arn = filledArn(spec.arn(), variables, filling, region, accountId);
+            String arn = RequestResources.filledArn("ec2", spec.arn(), variables, filling, region, accountId,
+                    regionResolver::partitionForRegion);
             if (arn != null) {
                 result.put(key, List.of(arn));
             }
@@ -3384,29 +3464,6 @@ public class IamConditionContextResolver {
             }
         });
         return keys;
-    }
-
-    /**
-     * The ARN of EC2's type {@code type}, each of its {@code variables} taking its value in {@code filling}, the
-     * Region and account those of {@code region} and {@code accountId} it leaves out, in the partition of the Region
-     * it takes; null when it leaves out another variable, or when a Region or account it is given would move the
-     * ARN's other parts (a {@code PeerRegion} of {@code eu-west-1:111111111111:vpc/x} is no Region).
-     */
-    private String filledArn(String type, Set<String> variables, Map<String, String> filling, String region,
-                             String accountId) {
-        Map<String, String> others = new HashMap<>(filling);
-        String arnRegion = others.remove("Region");
-        String arnAccount = others.remove("Account");
-        if (!others.keySet().containsAll(variables.stream()
-                .filter(variable -> !"Region".equals(variable) && !"Account".equals(variable)).toList())) {
-            return null;
-        }
-        arnRegion = arnRegion == null ? region : arnRegion;
-        arnAccount = arnAccount == null ? accountId : arnAccount;
-        String arn = RequestResources.filledArn("ec2", type, others, regionResolver.partitionForRegion(arnRegion),
-                arnRegion, arnAccount);
-        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
-        return parsed.region().equals(arnRegion) && parsed.accountId().equals(arnAccount) ? arn : null;
     }
 
     private void addResourceTags(Map<String, List<String>> conditions, String resourceId,
@@ -3504,7 +3561,8 @@ public class IamConditionContextResolver {
         String partition = regionResolver.partitionForRegion(region);
         keys.forEach((key, spec) -> {
             String value = spec.fill().isEmpty() ? aliasOrMemberValue(resource, spec)
-                    : structureArn(RecordMembers.member(resource, spec.member()), spec, region, account);
+                    : RequestResources.structureArn("ec2", spec, RecordMembers.member(resource, spec.member()),
+                            region, account, regionResolver::partitionForRegion);
             if (value != null && !value.isBlank()) {
                 conditions.put(key, List.of(spec.arn() == null || !spec.fill().isEmpty() ? value
                         : RequestResources.idArn("ec2", spec.arn(), value, partition, region, account)));
@@ -3512,36 +3570,10 @@ public class IamConditionContextResolver {
         });
     }
 
-    /**
-     * The ARN a structure key's {@code structure} gives, each variable of its type filled by the field the key's
-     * {@code fill} names; null when the structure is absent or leaves a field out.
-     */
-    private String structureArn(JsonNode structure, RequestResourceMembers.ResourceKey spec, String region,
-                                String accountId) {
-        if (structure == null || !structure.isObject()) {
-            return null;
-        }
-        Map<String, String> filling = new HashMap<>();
-        spec.fill().forEach((variable, field) -> {
-            String value = memberValue(structure, field);
-            if (value != null && !value.isBlank()) {
-                filling.put(variable, value);
-            }
-        });
-        return filling.size() == spec.fill().size()
-                ? filledArn(spec.arn(), spec.fill().keySet(), filling, region, accountId) : null;
-    }
-
     /** The alias the resource holds in the key's {@code alias} member, else what it holds in its {@code member}. */
     private static String aliasOrMemberValue(JsonNode resource, RequestResourceMembers.ResourceKey spec) {
-        String alias = spec.alias() == null ? null : memberValue(resource, spec.alias());
-        return alias != null && !alias.isBlank() ? alias : memberValue(resource, spec.member());
-    }
-
-    /** The scalar the resource holds in the botocore member {@code member}, its field of that name, case aside. */
-    private static String memberValue(JsonNode resource, String member) {
-        JsonNode value = RecordMembers.member(resource, member);
-        return value != null && value.isValueNode() && !value.isNull() ? JsonNodes.asText(value) : null;
+        String alias = spec.alias() == null ? null : RecordMembers.scalar(resource, spec.alias());
+        return alias != null && !alias.isBlank() ? alias : RecordMembers.scalar(resource, spec.member());
     }
 
     private void putStoredTags(Map<String, List<String>> conditions, String region, String resourceId,

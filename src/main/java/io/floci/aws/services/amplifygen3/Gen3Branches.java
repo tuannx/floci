@@ -17,6 +17,7 @@ import tools.jackson.databind.node.ObjectNode;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -29,25 +30,36 @@ import java.util.function.Consumer;
 public class Gen3Branches {
 
     private static final Logger LOG = Logger.getLogger(Gen3Branches.class);
-    private static final String PRODUCTION = "production";
+    static final String PRODUCTION = "production";
     private static final String SOURCE_UPLOAD = "source-upload";
     private static final int MAX_NAME = 128;
 
     private final AmplifyGen3Service gen3;
     private final Gen3BranchStore store;
     private final Gen3Databases databases;
+    private final Gen3BackendHost host;
     private final Clock clock;
 
     @Inject
-    public Gen3Branches(AmplifyGen3Service gen3, Gen3BranchStore store, Gen3Databases databases, Clock clock) {
+    public Gen3Branches(AmplifyGen3Service gen3, Gen3BranchStore store, Gen3Databases databases, Gen3BackendHost host,
+                        Clock clock) {
         this.gen3 = gen3;
         this.store = store;
         this.databases = databases;
+        this.host = host;
         this.clock = clock;
     }
 
-    /** @param endpoint where the database answers, or null when the branch has none yet */
-    public record Described(Gen3Branch branch, EndpointInfo endpoint) {
+    /**
+     * @param url      that of the backend, or null like {@code endpoint}
+     * @param endpoint where the database answers, or null when the branch has none yet
+     */
+    public record Described(Gen3Branch branch, String url, EndpointInfo endpoint) {
+    }
+
+    /** The hosts of the backends, for the certificate of Floci. */
+    List<String> certificateHosts() {
+        return host.certificateHosts();
     }
 
     /** A branch with its database, which is started when it does not run, as AWS wakes one that sleeps. */
@@ -55,10 +67,11 @@ public class Gen3Branches {
         AmplifyGen3RequestShapes.check("GetBranch", named(appName, environmentName, name));
         Gen3Branch branch = require(appName, environmentName, name, region);
         if (!Gen3Branch.READY.equals(branch.status())) {
-            return new Described(branch, null);
+            return new Described(branch, null, null);
         }
+        host.ensureCertified();
         try {
-            return new Described(branch, wake(branch));
+            return new Described(branch, host.url(branch), wake(branch));
         } catch (SQLException | RuntimeException e) {
             if (store.current(branch).isEmpty()) {
                 throw notFound(name);
@@ -116,7 +129,7 @@ public class Gen3Branches {
         }
         JsonNode own = environment.settings().path("Backend");
         return new Backend(name, settings.path("MigrationsDirectory").stringValue(null), member(own, "Auth"),
-                member(own, "Database"), null, newKey, null);
+                member(own, "Database"), null, newKey, null, null);
     }
 
     private static JsonNode member(JsonNode settings, String name) {
@@ -175,7 +188,7 @@ public class Gen3Branches {
                 .map(Gen3Branches::again).orElseGet(() -> new Gen3Branch(deployment.accountId(), deployment.region(),
                         deployment.appName(), environment.name(), name, arn(deployment, name),
                         UUID.randomUUID().toString(), gitBranch, EpochSeconds.fromInstant(clock.instant()),
-                        Gen3Branch.CREATING, null, List.of()));
+                        Gen3Branch.CREATING, null, List.of(), null, null, null, null));
     }
 
     static String arn(Gen3Deployment deployment, String name) {
@@ -229,6 +242,25 @@ public class Gen3Branches {
         }
     }
 
+    /**
+     * Has the branch of a deployment that went live use its sign-in settings, and notes when the first one did. Called
+     * with the service's lock.
+     */
+    void live(Gen3Deployment deployment) {
+        if (deployment.backend() == null) {
+            return;
+        }
+        JsonNode auth = deployment.backend().auth();
+        Map<String, String> emails = deployment.backend().emailTemplates();
+        store.find(deployment.region(), deployment.appName(), deployment.environmentName(),
+                deployment.backend().branchName()).ifPresent(branch -> {
+                    Gen3Branch noted = branch.deployedAt() == null ? branch.deployed(deployment.endedAt()) : branch;
+                    Gen3Branch changed = auth == null ? noted : noted.withAuth(auth.stringValue(null),
+                            Gen3AuthSettings.secrets(auth.stringValue(null), deployment.variables()));
+                    store.put(emails == null ? changed : changed.withEmailTemplates(emails));
+                });
+    }
+
     /** Starts the database. A branch that was deleted meanwhile leaves none behind. */
     private EndpointInfo wake(Gen3Branch branch) throws SQLException {
         EndpointInfo endpoint = databases.wake(branch);
@@ -249,7 +281,7 @@ public class Gen3Branches {
         return AmplifyGen3Service.notFound("Branch with name '" + name + "' not found");
     }
 
-    private static boolean isProduction(Gen3Environment environment) {
+    static boolean isProduction(Gen3Environment environment) {
         return Gen3Settings.PRODUCTION.equals(environment.type());
     }
 

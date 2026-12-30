@@ -219,6 +219,16 @@ public class Gen3DeploymentStore {
                 .filter(alias -> alias.host().equals(host)).findFirst();
     }
 
+    /** Whether a deployment to another environment is being built with this host as that of its site. */
+    boolean isPromised(String host, Gen3Deployment asking) {
+        String url = "https://" + host;
+        return deployments.scanAllAccountEntries(key -> true).stream()
+                .map(AccountAwareStorageBackend.AccountEntry::value).filter(Gen3Deployment::unfinished)
+                .filter(deployment -> !Gen3Branches.arn(deployment, "").equals(Gen3Branches.arn(asking, "")))
+                .map(deployment -> deployment.variables().get(Gen3ApiKeys.APP_VARIABLE))
+                .anyMatch(variable -> variable != null && url.equals(variable.value()));
+    }
+
     Optional<Gen3Alias> aliasOfArn(String arn) {
         return aliases.scanAllAccountEntries(key -> true).stream().map(AccountAwareStorageBackend.AccountEntry::value)
                 .filter(alias -> alias.arn().equals(arn)).findFirst();
@@ -250,6 +260,10 @@ public class Gen3DeploymentStore {
     /** Removes the databases of all branches, which a reset would leave without a record of them. */
     void removeDatabases() {
         branches.removeAll();
+    }
+
+    void afterReset() {
+        branches.afterReset();
     }
 
     void clear() {

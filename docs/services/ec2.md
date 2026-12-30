@@ -678,7 +678,7 @@ naming different VPCs find nothing.
 |--------|-------------|
 | RunInstances | Creates one or more local EC2 instances, starting Docker-backed runtime when not in mock mode. Security groups come from `SecurityGroupId.N` or, as Terraform sends them with an interface spec, from the primary interface's `NetworkInterface.1.SecurityGroupId.N`; both in one request is `InvalidParameterCombination`. A launch without groups uses the default security group of its subnet's VPC. Each `TagSpecification` tags the resource type it names: `instance` the instances, `volume` the EBS volumes the launch creates and `network-interface` the interfaces it creates. A launch template's tags for each of those types apply too, a request tag replacing the template's tag of the same key. A rejected tag fails the launch before anything is created. A retry with the same `ClientToken` and the same request returns the first call's reservation, its instances as they are now, and launches nothing; the same token with any other parameter, compared as sent (a launch template by name and version, not its contents), fails with `IdempotentParameterMismatch`. `Placement.AvailabilityZone` without a subnet launches in that zone's default subnet. With a `SubnetId` or `Placement.AvailabilityZone` the token is zonal, so another Availability Zone launches there. `DryRun` does not use a token up, and a call that fails does not record it. |
 | CreateFleet | Creates an instant local fleet from launch-template configurations and on-demand or spot overrides. DryRun returns the AWS-compatible `DryRunOperation` error without launching instances. An override's `SubnetId` naming several subnets separated by commas is not yet split: the fleet takes it as one subnet ID, though IAM checks the request on each subnet it names. |
-| DescribeInstances | Lists or returns stored EC2 instances. `DryRun=true` is answered with `DryRunOperation` before any ID or filter is checked, as AWS answers it. A filter name the API reference does not list for DescribeInstances (`tag:<key>` is listed, and `tag-value` is taken too, as AWS takes it) is `InvalidParameterValue` ("The filter '<name>' is invalid"), and that is reported after the `InstanceId` and `MaxResults` combination but before a `MaxResults` below 5. |
+| DescribeInstances | Lists or returns stored EC2 instances. The `network-interface.attachment.status` filter matches an instance when one of its network interface attachments has a requested status. `DryRun=true` is answered with `DryRunOperation` before any ID or filter is checked, as AWS answers it. A filter name the API reference does not list for DescribeInstances (`tag:<key>` is listed, and `tag-value` is taken too, as AWS takes it) is `InvalidParameterValue` ("The filter '<name>' is invalid"), and that is reported after the `InstanceId` and `MaxResults` combination but before a `MaxResults` below 5. |
 | TerminateInstances | Terminates instances and updates their stored lifecycle state. |
 | StartInstances | Starts stopped instances and their local runtime when applicable. |
 | StopInstances | Stops running instances and updates their stored lifecycle state. |
@@ -687,7 +687,7 @@ naming different VPCs find nothing.
 | GetConsoleOutput | Returns a console log carrying the guest's SSH host keys between the `-----BEGIN SSH HOST KEY KEYS-----` and `-----END SSH HOST KEY KEYS-----` markers cloud-init prints, read from the running instance container. An instance that is not running, or whose container cannot be read, returns an empty log, as a just-launched one does on AWS. An instance in another region is `InvalidInstanceID.NotFound`. `DryRun=true` returns `DryRunOperation` before the instance is looked up, as on AWS. |
 | DescribeInstanceCreditSpecifications | Returns the CPU credit option of burstable performance instances. A named instance id reports the option the instance acquired at launch, either the explicit `CreditSpecification.CpuCredits` or the family default, `standard` for t2 and `unlimited` for t3, t3a and t4g. An id that is not a burstable performance instance reports `standard`, and only an unknown id is an error. Naming no id returns the instances on the unlimited option, including one that kept `unlimited` after a resize onto a non-burstable type. `Filter.N` supports the modeled `instance-id` and narrows whichever set the request selected. `MaxResults` accepts 5 through 1000 and cannot be combined with instance ids. `DryRun=true` returns `DryRunOperation`. |
 | DescribeInstanceAttribute | Returns a supported attribute for an instance. `ebsOptimized` reports what `RunInstances` (or its launch template) set; instances launched by CloudFormation, Auto Scaling or Fleet report `false`. `DryRun=true` is answered with `DryRunOperation` once `InstanceId` and `Attribute` are given, before anything is looked up, as AWS answers it. |
-| ModifyInstanceAttribute | Updates supported mutable attributes for an instance. `UserData.Value` (base64) needs the instance stopped, as on AWS, and answers `IncorrectInstanceState` otherwise. A group or `SourceDestCheck` change on an instance with more than one network interface answers `InvalidInstanceID` ("There are multiple interfaces attached to instance..."), as on AWS; change each interface with `ModifyNetworkInterfaceAttribute` instead. |
+| ModifyInstanceAttribute | Updates supported mutable attributes for an instance. `UserData.Value` (base64) needs the instance stopped, as on AWS, and answers `IncorrectInstanceState` otherwise. A group or `SourceDestCheck` change on an instance with more than one network interface answers `InvalidInstanceID` ("There are multiple interfaces attached to instance..."), as on AWS; change each interface with `ModifyNetworkInterfaceAttribute` instead. A request naming more than one attribute (by `Attribute` or by the members setting them) answers `InvalidParameterCombination` ("You can specify only one attribute at a time.") and changes none, as AWS takes "only one attribute at a time". |
 | ModifyInstanceMetadataOptions | Updates an instance's IMDS options, changing only the fields the request names. An EKS cluster node is refused with `OperationNotPermitted`. |
 
 ### VPCs
@@ -697,7 +697,7 @@ naming different VPCs find nothing.
 | CreateVpc | Creates a VPC with the requested CIDR block. `InstanceTenancy` accepts `default` or `dedicated`; `host` is rejected with `InvalidParameterValue`, as on AWS. `DryRun=true` is answered with `DryRunOperation` and creates nothing. A tag specification error keeps its own error; the CIDR block and the tenancy are checked only without `DryRun`. |
 | DescribeVpcs | Lists or returns stored VPCs. `DryRun=true` is answered with `DryRunOperation` before any ID or filter is checked, as AWS answers it. |
 | DeleteVpc | Deletes a VPC from the local EC2 store, together with its default security group and rules, main route table and default network ACL. Docker network cleanup waits for an in-flight creation and prevents queued attaches from recreating the deleted network. Fails with `DependencyViolation` while the VPC still has a subnet, a security group, route table or network ACL other than those defaults, a VPC endpoint, an attached internet gateway or egress-only internet gateway, a transit gateway attachment, an Elastic Load Balancing v2 load balancer, or anything still holding a network interface in one of its subnets: an instance that is not terminated, a NAT gateway that is not deleted or failed, a standalone network interface, an interface endpoint, or a Lambda function or published version configured in the VPC. |
-| ModifyVpcAttribute | Updates supported VPC attributes. |
+| ModifyVpcAttribute | Updates supported VPC attributes. `EnableDnsSupport` and `EnableDnsHostnames` in one request answer `InvalidParameterCombination` and change neither: "You cannot modify the DNS resolution and DNS hostnames attributes in the same request." |
 | DescribeVpcAttribute | Returns a supported VPC attribute. `DryRun=true` is answered with `DryRunOperation` once `VpcId` and `Attribute` are given, before anything is looked up, as AWS answers it. |
 | CreateDhcpOptions | Creates a DHCP options set with the supplied configurations and optional tags. |
 | DescribeDhcpOptions | Lists DHCP options sets by ID or filters, with paginated results. `DryRun=true` is answered with `DryRunOperation` before any ID or filter is checked, as AWS answers it. |
@@ -1106,8 +1106,7 @@ omitted from the response entirely when no blocks are set, rather than sent empt
 Creating a gateway with either default-route-table option enabled also creates the route table
 AWS creates, and reports its id as `associationDefaultRouteTableId` and
 `propagationDefaultRouteTableId`. Both name the same table. Disabling both leaves the ids absent.
-The actions that operate on transit gateway route tables directly — creating them, associating
-attachments, enabling propagation — are not implemented yet, and neither are attachments.
+Attachments and further route tables have their own actions, described below.
 
 State is reported settled rather than transitional: AWS returns a new gateway as `pending` and
 reaches `available` roughly a minute later, and reports `deleting` before `deleted`. Nothing here
@@ -1327,6 +1326,7 @@ A repeated `ClientToken` returns the endpoint the first call created (`Idempoten
 |--------|-------------|
 | CreateCapacityReservation | Reserves EC2 instance capacity in a specific Availability Zone. `DryRun=true` is answered with `DryRunOperation` and changes nothing, once its required members are given and its numbers and dates parse; as on AWS, the instance type, count and Availability Zone aren't checked first. |
 | DescribeCapacityReservations | Lists or returns stored Capacity Reservations. `DryRun=true` is answered with `DryRunOperation` before any id is looked up, so a well-formed id that names nothing still gets it. |
+| GetCapacityReservationUsage | Returns the state, instance type, total and available capacity, and the owner's current instance count for an unshared reservation. The single owner entry fits on one page. Shared and interruptible reservation usage are outside Floci's current capacity model. |
 | ModifyCapacityReservation | Updates `InstanceCount`, `EndDate`, `EndDateType` or `InstanceMatchCriteria` in place. `DryRun=true` is answered with `DryRunOperation` and changes nothing. |
 | CancelCapacityReservation | Marks a Capacity Reservation `cancelled` and its available count `0`, matching real AWS's retain-but-cancel behaviour rather than deleting the record. `DryRun=true` is answered with `DryRunOperation` and changes nothing, once `CapacityReservationId` is given; as on AWS, the reservation isn't looked up first. |
 
@@ -1551,17 +1551,21 @@ the template's values; devices only one side maps apply as given. A request entr
 volume (`Ebs`), an instance store volume (`VirtualName`) or nothing (`NoDevice`), replaces the
 template's choice for it, an `Ebs` block still merging member by member into the template's. An
 Auto Scaling group launching from a template or a launch configuration gets its mappings the same
-way. CloudFormation does not pass them yet: an `AWS::EC2::Instance` launches without the
-`BlockDeviceMappings` it or its launch template declares, and an `AWS::EC2::LaunchTemplate` or
-`AWS::AutoScaling::LaunchConfiguration` stores none, so instances launched from what a stack
-creates get the AMI's devices alone. A mapping naming a `VolumeType` AWS doesn't know, or one not in
+way. In CloudFormation, an `AWS::EC2::Instance` launches with its own `BlockDeviceMappings` merged
+over those of the launch template it names, and an `AWS::AutoScaling::LaunchConfiguration` stores
+its own, while an `AWS::EC2::LaunchTemplate` stores none. A mapping naming a `VolumeType` AWS doesn't know, or one not in
 lower case (`GP3A`), fails with `UnknownVolumeType`, though `CreateVolume` takes a type in any case.
 `RunInstances` also refuses, with `InvalidParameterCombination`, an io1, io2 or io2a mapping without
 `Iops`, and a gp2, st1, sc1, standard or untyped mapping with it, as on AWS (measured with dry-run
-launches); gp3 and gp3a take `Iops` or not, and the launch checks no IOPS range. It checks the
-request's entries and the template's each on their own: a request entry naming no type for a device the
-template maps takes the template's type unchecked. `CreateFleet` and Auto Scaling launches don't get the
-`Iops` check yet. A mapping with `NoDevice` set creates no device, so it is not checked. Template
+launches); gp3 and gp3a take `Iops` or not, and the launch checks no IOPS range. After that, a mapping
+with `Throughput` whose type isn't gp3 or gp3a, or that names none, fails with
+`InvalidBlockDeviceMapping` ("throughput cannot be specified with the volumeType of device '/dev/sdf'",
+naming the device as the mapping writes it), as on AWS (measured). Both checks apply to each device as
+the launch makes it, a request entry merged member by member into the template's entry for the same
+device, as AWS checks it (measured): an entry changing a template's gp3 device with `Iops` to gp2 is
+refused, one changing it to io1 launches with the template's `Iops`, and an entry adding `Throughput`
+to a template's gp2 device is refused. `CreateFleet`, Auto Scaling and CloudFormation
+(`AWS::EC2::Instance`) launches don't get the `Iops` and `Throughput` checks yet. A mapping with `NoDevice` set creates no device, so it is not checked. Template
 versions are not checked when they are stored, so a template with such a mapping is accepted by
 `CreateLaunchTemplate` and fails at launch, as on AWS.
 
@@ -1586,11 +1590,13 @@ launch creates one EBS volume for each device left, attached at that device:
   its first attach, while the instance starts; one made from a snapshot that holds none, and the
   root, start empty.
 - The root takes the AMI root's `VolumeType`, else `gp3`; other devices default to `gp2`, as
-  `CreateVolume` does. `Iops` applies only to `gp3`, `io1` and `io2` volumes and `Throughput` only
-  to `gp3`, so a request entry that changes a template device's type does not carry the old type's
-  settings over. A `gp3` volume gets AWS's baseline for whichever of the two it leaves out, 3000
+  `CreateVolume` does. `Iops` applies only to `gp3`, `gp3a`, `io1`, `io2` and `io2a` volumes and
+  `Throughput` only to `gp3` and `gp3a`, the types `CreateVolume` takes them for. A request entry that changes a template device's type keeps the template's `Iops` and
+  `Throughput`: a type that takes them gets them (a gp3 device's `Iops` stay on it as io1), one that
+  doesn't is refused by `RunInstances` (above), and a launch that doesn't check them drops them. A `gp3` or `gp3a` volume gets AWS's baseline for whichever of the two it leaves out, 3000
   IOPS and 125 MiB/s, and a `gp2` volume its baseline IOPS for its size, as `CreateVolume` and
-  `ModifyVolume` give them. A volume is encrypted when
+  `ModifyVolume` give them; an `st1`, `sc1` or `standard` volume reports neither, as on AWS
+  (measured). A volume is encrypted when
   its entry or its snapshot says so, or when encryption by default is on.
 - `DeleteOnTermination` defaults to `true` for every device a launch creates. When the instance
   terminates, the volumes whose
@@ -1712,7 +1718,8 @@ profile.
 | Action | Description |
 |--------|-------------|
 | CreateNetworkInterface | Creates a standalone elastic network interface (ENI) in a subnet, unattached. `Ipv6Addresses` names IPv6 addresses inside one of the subnet's IPv6 blocks; `Ipv6AddressCount` draws that many from the subnet. Left out, the subnet's `AssignIpv6AddressOnCreation` gives the interface one address; an explicit `0` overrides it. Create and describe responses also expose the first assigned IPv6 address as `ipv6Address`, omitting it when the interface has none. `DryRun=true` is answered with `DryRunOperation` before any resource is looked up, as AWS answers it: an unknown subnet or security group still gets it, and nothing is created or leased; a missing `SubnetId` is refused first. |
-| DescribeNetworkInterfaces | Lists network interfaces, including primary interfaces for EC2 instances and EKS nodes, standalone ENIs created with `CreateNetworkInterface`, and ENIs for interface VPC endpoints. `DryRun=true` is answered with `DryRunOperation` before any id is looked up, so a well-formed id that names nothing still gets it. |
+| DescribeNetworkInterfaceAttribute | Reads one of `attachment`, `description`, `groupSet`, `sourceDestCheck` or `associatePublicIpAddress` without changing attachments. When `RunInstances` creates a primary interface, it retains the description from the request or the selected launch template. Public IPv4 assignment reflects the primary interface's launch setting, including the subnet default. |
+| DescribeNetworkInterfaces | Lists network interfaces, including primary interfaces for EC2 instances and EKS nodes, standalone ENIs created with `CreateNetworkInterface`, and ENIs for interface VPC endpoints. The attachment filters are `attachment.attachment-id`, `attachment.attach-time`, `attachment.delete-on-termination`, `attachment.device-index`, `attachment.instance-id`, `attachment.instance-owner-id`, and `attachment.status`. Each matches the corresponding field in the response. An interface without an attachment cannot match any of these filters. `DryRun=true` is answered with `DryRunOperation` before any id is looked up, so a well-formed id that names nothing still gets it. |
 | AttachNetworkInterface | Attaches an available standalone ENI to a running or stopped instance at a device index. An interface a service holds, such as an ECS `awsvpc` task's, is refused; Floci answers with `InvalidNetworkInterface.InUse`, the code it uses for any interface in use (AWS documents the refusal but no error code). `DryRun=true` is answered with `DryRunOperation` before any resource is looked up, as AWS answers it: an unknown instance, an interface in use or a taken index still gets it, and nothing is attached; a missing `NetworkInterfaceId`, `InstanceId` or `DeviceIndex` is refused first. |
 | DetachNetworkInterface | Detaches a standalone ENI by attachment ID, returning it to `available`. `DryRun=true` is answered with `DryRunOperation` before any resource is looked up, as AWS answers it: an unknown attachment still gets it; a missing `AttachmentId` is refused first. |
 | AssignIpv6Addresses | Gives a standalone ENI or an instance's launch-created interface the named IPv6 addresses (`Ipv6Addresses.N`) or a count drawn from its subnet (`Ipv6AddressCount`); one of the two is required. `assignedIpv6Addresses` lists only the addresses the call added. An address outside the subnet's IPv6 blocks answers `InvalidParameterValue`, one another interface holds `InvalidIPAddress.InUse`. Prefix delegation (`Ipv6Prefix`, `Ipv6PrefixCount`) answers `UnsupportedOperation`. |
@@ -2018,6 +2025,7 @@ State is reported settled rather than transitional, as elsewhere in this service
 | `FLOCI_SERVICES_EC2_APP_PORT_RANGE_START` | `30000` | Start of the host-port range for published app ports |
 | `FLOCI_SERVICES_EC2_APP_PORT_RANGE_END` | `30999` | End of the host-port range for published app ports |
 | `FLOCI_SERVICES_EC2_MAX_PUBLISHED_PORTS_PER_INSTANCE` | `20` | Max published ports per instance; also the widest single-rule span published |
+| `FLOCI_SERVICES_EC2_VOLUME_HELPER_IMAGE` | `floci/ec2-volume-helper:local` | Image of the helper container that manages volume devices. Floci builds the default itself; an image without zstd keeps EBS snapshots without data |
 | `FLOCI_SERVICES_EC2_SOCAT_IMAGE` | `alpine/socat:1.8.1.3` | Image used for the port-forwarding sidecar |
 | `FLOCI_SERVICES_EC2_MOCK` | `false` | Skip Docker; instances jump directly to final state (useful for tests) |
 | `FLOCI_SERVICES_EC2_MOCK_PUBLIC_ADDRESSES` | `none` | Automatic public IPv4 address of a mock instance: `none`, `documentation` (from `203.0.113.0/24`, which routes nowhere) or `fixed` (see below). Instances with containers always report their reachable address (see [Public IPv4 addresses](#public-ipv4-addresses)) |

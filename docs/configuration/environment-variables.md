@@ -127,14 +127,16 @@ a response; when the writer falls 10,000 lines behind, new lines are dropped and
 
 ### Per-service storage overrides
 
-Each service can override the global storage mode and flush interval. Replace `<SERVICE>` with the uppercase service name:
+The services listed below can override the global storage mode and flush interval; the others follow the global mode. Replace `<SERVICE>` with the name in the list:
 
 ```
 FLOCI_STORAGE_SERVICES_<SERVICE>_MODE=hybrid
 FLOCI_STORAGE_SERVICES_<SERVICE>_FLUSH_INTERVAL_MS=5000
 ```
 
-Available service names: `SSM`, `SQS`, `S3`, `DYNAMODB`, `SNS`, `LAMBDA`, `CLOUDWATCHLOGS`, `CLOUDWATCHMETRICS`, `SECRETSMANAGER`, `ACM`, `OPENSEARCH`, `RDS`, `ELASTICACHE`, `APPCONFIG`, `APPCONFIGDATA`, `BACKUP`, `FIS`.
+Available service names: `ACM`, `APPCONFIG`, `APPCONFIGDATA`, `APPSYNC`, `APS`, `BACKUP`, `BATCH`, `CLOUDFRONT`, `CLOUDTRAIL`, `CLOUDWATCHLOGS`, `CLOUDWATCHMETRICS`, `CODEBUILD`, `CODEDEPLOY`, `CODEPIPELINE`, `CONFIG`, `CONTROLTOWER`, `DYNAMODB`, `EC2`, `ECS`, `EFS`, `ELASTICACHE`, `ELASTICBEANSTALK`, `EMRCONTAINERS`, `EMRSERVERLESS`, `FIS`, `GUARDDUTY`, `LAKEFORMATION`, `LAMBDA`, `LIGHTSAIL`, `MEMORYDB`, `NEPTUNE`, `OPENSEARCH`, `PAYMENTCRYPTOGRAPHY`, `RDS`, `REDSHIFT`, `REKOGNITION`, `RESOURCE_GROUPS`, `RESOURCEEXPLORER2`, `RUM`, `S3`, `S3TABLES`, `S3VECTORS`, `SAGEMAKER`, `SECRETSMANAGER`, `SNS`, `SQS`, `SSM`, `TAGGING`, `TRANSCRIBE`.
+
+`CLOUDFRONT`, `EC2`, `NEPTUNE`, `RDS`, `REDSHIFT`, `S3`, `SQS` take only the mode, not a flush interval.
 
 See [Storage Modes](./storage.md) for a full explanation of each mode.
 
@@ -385,7 +387,7 @@ See [Initialization Hooks](./initialization-hooks.md) for lifecycle phases and s
 
 | Variable | Default | Description |
 |---|---|---|
-| `FLOCI_SERVICES_IAM_ENABLED` | `true` | Enable the IAM service |
+| `FLOCI_SERVICES_IAM_ENABLED` | `true` | Enable the IAM and STS services |
 | `FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED` | `false` | When `true`, enforce IAM policies on API calls. Leave `false` for most local development scenarios |
 | `FLOCI_SERVICES_IAM_SEED_DEPLOYER_PRINCIPAL` | `false` | Create a local `floci-deployer` IAM user with `AdministratorAccess` and static `floci`/`floci` credentials |
 | `FLOCI_SERVICES_IAM_SEED_DEPLOYER_ACCESS_KEY_ID` | `floci` | Access key ID of the seeded deployer's key: `floci`, or 16 to 128 word characters (for example `AKIA` plus 16 uppercase letters and digits) to be able to deactivate or delete it. Floci refuses to start with any other value |
@@ -464,6 +466,7 @@ See [Initialization Hooks](./initialization-hooks.md) for lifecycle phases and s
 | Variable | Default | Description |
 |---|---|---|
 | `FLOCI_SERVICES_STEPFUNCTIONS_ENABLED` | `true` | Enable the Step Functions service |
+| `FLOCI_SERVICES_STEPFUNCTIONS_ALLOW_PLAINTEXT_HTTP` | `false` | Let HTTP Tasks call plain `http://` endpoints; AWS allows only HTTPS |
 
 ### CloudFormation
 
@@ -479,8 +482,8 @@ See [Initialization Hooks](./initialization-hooks.md) for lifecycle phases and s
 | Variable | Default | Description |
 |---|---|---|
 | `FLOCI_SERVICES_CLOUDCONTROL_ENABLED` | `true` | Enable the Cloud Control API service |
-| `FLOCI_SERVICES_CLOUDCONTROL_CREATE_WORKER_THREADS` | `4` | Threads that run `CreateResource` provisioning |
-| `FLOCI_SERVICES_CLOUDCONTROL_CREATE_QUEUE_CAPACITY` | `64` | Creates that may wait for a free thread; past that a new `CreateResource` fails with `ThrottlingException` |
+| `FLOCI_SERVICES_CLOUDCONTROL_CREATE_WORKER_THREADS` | `4` | Threads that run `CreateResource` and `UpdateResource` provisioning |
+| `FLOCI_SERVICES_CLOUDCONTROL_CREATE_QUEUE_CAPACITY` | `64` | Creates and updates that may wait for a free thread; past that a new one fails with `ThrottlingException` |
 
 ### ACM (Certificate Manager)
 
@@ -696,7 +699,7 @@ These services spawn Docker containers. They require access to the Docker socket
 | `FLOCI_SERVICES_APS_CLOUDWATCH_METRICS_ENABLED` | `true` | Publish AMP's `AWS/Prometheus` metrics to CloudWatch once a minute: the anomaly detectors' and those Cortex counts for each workspace |
 | `FLOCI_SERVICES_APS_CORTEX_IMAGE` | `quay.io/cortexproject/cortex:v1.22.0` | Docker image of the Cortex that serves the workspaces' Prometheus-compatible APIs |
 | `FLOCI_SERVICES_APS_SCRAPER_IMAGE` | `prom/prometheus:v3.17.0` | Docker image of the Prometheus agent each scraper's collector runs |
-| `FLOCI_SERVICES_APS_CLOUDWATCH_COLLECTOR_IMAGE` | `public.ecr.aws/aws-observability/aws-otel-collector:v0.51.0` | Docker image of the OpenTelemetry collector (AWS's ADOT build) a scraper writing to a CloudWatch dataset runs |
+| `FLOCI_SERVICES_APS_CLOUDWATCH_COLLECTOR_IMAGE` | `amazon/aws-otel-collector:v0.51.0` | Docker image of the OpenTelemetry collector (AWS's ADOT build) a scraper writing to a CloudWatch dataset runs |
 | `FLOCI_SERVICES_APS_KAFKA_EXPORTER_IMAGE` | `danielqsj/kafka-exporter:v1.12.0` | Docker image of the kafka_exporter a scraper's managed Kafka exporter runs |
 | `FLOCI_SERVICES_APS_OPENSEARCH_EXPORTER_IMAGE` | `prometheuscommunity/elasticsearch-exporter:v1.11.0` | Docker image of the elasticsearch_exporter a scraper's managed OpenSearch exporter runs |
 | `FLOCI_SERVICES_APS_CORTEX_URL` | _(none)_ | URL of an existing Cortex, run with `-auth.enabled=true`. When set, Floci skips managing the container |
@@ -763,7 +766,10 @@ See [Web Console](../ui/index.md) for running the console and swapping in a thir
 | `FLOCI_SERVICES_AUTOSCALING_ENABLED` | `true` | Enable the Auto Scaling service |
 | `FLOCI_SERVICES_AMPLIFY_ENABLED` | `true` | Enable the AWS Amplify service |
 | `FLOCI_SERVICES_AMPLIFY_DEFAULT_BUILD_IMAGE` | `node:22` | Docker image the builds of AWS Amplify's `StartJob` run in |
+| `FLOCI_SERVICES_AMPLIFYGEN3_AUTH_IMAGE` | `node:24-alpine` | Image that runs the sign-in of AWS Amplify Gen 3 backends; it needs Node.js and npm |
+| `FLOCI_SERVICES_AMPLIFYGEN3_AUTH_URL` | _(none)_ | `http://` URL of a sign-in server of AWS Amplify Gen 3 backends that runs already. When set, Floci starts no container for it |
 | `FLOCI_SERVICES_AMPLIFYGEN3_BUILD_IMAGE` | `node:24` | Docker image the builds and servers of AWS Amplify Gen 3 run in |
+| `FLOCI_SERVICES_AMPLIFYGEN3_DATA_API_IMAGE` | `postgrest/postgrest:v14.18` | PostgREST image of the Data API of AWS Amplify Gen 3 backends |
 | `FLOCI_SERVICES_AMPLIFYGEN3_DATABASE_IMAGE` | `postgres:17-alpine` | Docker image of the databases of AWS Amplify Gen 3 backends |
 | `FLOCI_SERVICES_AMPLIFY_DOCKER_NETWORK` | _(none)_ | Docker network for the containers of AWS Amplify builds and servers |
 | `FLOCI_SERVICES_AMPLIFYBACKEND_ENABLED` | `true` | Enable the AWS Amplify Backend service |
@@ -787,5 +793,26 @@ See [Web Console](../ui/index.md) for running the console and swapping in a thir
 | `FLOCI_SERVICES_RESOURCEEXPLORER2_ENABLED` | `true` | Enable the Resource Explorer 2 service |
 | `FLOCI_SERVICES_APPCONFIG_ENABLED` | `true` | Enable the AppConfig service |
 | `FLOCI_SERVICES_APPCONFIGDATA_ENABLED` | `true` | Enable the AppConfig Data service |
+| `FLOCI_SERVICES_APPLICATIONAUTOSCALING_ENABLED` | `true` | Enable the Application Auto Scaling service |
+| `FLOCI_SERVICES_CLOUDHSMV2_ENABLED` | `true` | Enable the AWS CloudHSM v2 service |
+| `FLOCI_SERVICES_DETECTIVE_ENABLED` | `true` | Enable the Amazon Detective service |
+| `FLOCI_SERVICES_EC2INSTANCECONNECT_ENABLED` | `true` | Enable the EC2 Instance Connect service |
+| `FLOCI_SERVICES_EFS_ENABLED` | `true` | Enable the Amazon EFS service |
+| `FLOCI_SERVICES_EMRSERVERLESS_ENABLED` | `true` | Enable the EMR Serverless service |
+| `FLOCI_SERVICES_IOTDATA_ENABLED` | `true` | Enable the IoT Data service |
+| `FLOCI_SERVICES_KINESISVIDEO_ENABLED` | `true` | Enable the Kinesis Video Streams service |
+| `FLOCI_SERVICES_LIGHTSAIL_ENABLED` | `true` | Enable the Amazon Lightsail service |
+| `FLOCI_SERVICES_MACIE2_ENABLED` | `true` | Enable the Amazon Macie service |
+| `FLOCI_SERVICES_OBSERVABILITYADMIN_ENABLED` | `true` | Enable the CloudWatch Observability Admin service |
+| `FLOCI_SERVICES_ROLESANYWHERE_ENABLED` | `true` | Enable the IAM Roles Anywhere service |
+| `FLOCI_SERVICES_ROUTE53RESOLVER_ENABLED` | `true` | Enable the Route 53 Resolver service |
+| `FLOCI_SERVICES_S3VECTORS_ENABLED` | `true` | Enable the S3 Vectors service |
+| `FLOCI_SERVICES_SAGEMAKER_ENABLED` | `true` | Enable the Amazon SageMaker service |
+| `FLOCI_SERVICES_WAFV2_ENABLED` | `true` | Enable the AWS WAF v2 service |
+| `FLOCI_SERVICES_XRAY_ENABLED` | `true` | Enable the AWS X-Ray service |
+| `FLOCI_SERVICES_SAGEMAKER_DOCKER_NETWORK` | _(none)_ | Docker network for SageMaker containers |
+| `FLOCI_SERVICES_SAGEMAKER_GPU_ENABLED` | `false` | Attach local GPUs to training containers. See [GPU-backed training](../services/sagemaker.md#gpu-backed-training) |
+| `FLOCI_SERVICES_SAGEMAKER_GPU_MODE` | `cdi` | How the GPU request reaches the daemon: `cdi`, `device-ids` or `count` |
+| `FLOCI_SERVICES_SAGEMAKER_GPU_DEVICES` | _(none)_ | Comma-separated devices Floci may hand out in `cdi` and `device-ids` modes; unset allows none |
 
 The shared Docker network uses `FLOCI_DOCKER_NETWORK`. The former `FLOCI_SERVICES_DOCKER_NETWORK` remains a deprecated alias; the canonical key wins when both are explicitly set at the same configuration priority.

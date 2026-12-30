@@ -1,13 +1,13 @@
 package io.floci.aws.services.ec2;
 
 import io.floci.aws.core.common.AwsArnUtils;
+import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.RequestResources;
 import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.services.ec2.model.LaunchTemplateData;
 import io.floci.aws.services.ec2.model.Tag;
-import io.floci.aws.services.ec2.model.VpcPeeringConnection;
-import io.floci.aws.services.ec2.model.VpcPeeringConnectionVpcInfo;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.MultivaluedHashMap;
@@ -23,8 +23,8 @@ import java.util.Optional;
 import java.util.stream.IntStream;
 
 /**
- * Resolves EC2 names, attachments, and IAM instance profile and network ACL associations, the VPC a request reaches
- * through the peering connection it names, and reads the tags of the resource an ARN names.
+ * Resolves EC2 names, attachments, and IAM instance profile and network ACL associations, the resource a record it
+ * holds gives in the member the request-resources table names, and reads the tags of the resource an ARN names.
  */
 @ApplicationScoped
 public class Ec2StoredResourceArns implements StoredResourceArns {
@@ -75,26 +75,20 @@ public class Ec2StoredResourceArns implements StoredResourceArns {
     }
 
     /**
-     * The VPC an AcceptVpcPeeringConnection request acts on through the peering connection it names
-     * ({@code VpcPeeringConnectionId}): the connection's accepter VPC, in its own Region and account, which the VPC
-     * Peering Guide's policy granting acceptance "if the VPC has the tag Purpose=Peering" reads, on {@code vpc/*} in
-     * the accepting account. None for a connection the caller does not see from the Region, which the handler refuses,
-     * and for another member.
+     * The ARN of the resource the caller's record named by {@code value} gives in its {@code described} member, filled
+     * by the structure key the request-resources table reads from that member of an EC2 type's record (a peering
+     * connection's {@code AccepterVpcInfo}, by {@code ec2:AccepterVpc}: the accepter VPC, in its own Region and
+     * account), as EC2 holds the record of that type for the caller ({@link Ec2Service#heldResources}, a read that
+     * writes nothing). Empty when no type's key reads that member, the caller holds no such record, as for a
+     * connection the caller does not see from the Region, which the handler refuses, or the structure leaves out a
+     * field the ARN needs.
      */
     @Override
-    public List<String> through(String member, String value, String region) {
-        if (!"VpcPeeringConnectionId".equals(member)) {
-            return List.of();
-        }
-        Object held = ec2.heldResources(region, "vpc-peering-connection", List.of(value)).get(value);
-        VpcPeeringConnectionVpcInfo accepter = held instanceof VpcPeeringConnection pcx
-                ? pcx.getAccepterVpcInfo() : null;
-        if (accepter == null || !isSet(accepter.getVpcId()) || !isSet(accepter.getOwnerId())
-                || !isSet(accepter.getRegion())) {
-            return List.of();
-        }
-        return List.of(AwsArnUtils.Arn.of("ec2", accepter.getRegion(), accepter.getOwnerId(),
-                "vpc/" + accepter.getVpcId()).toString());
+    public Optional<String> described(String member, String value, String described, JsonNode request,
+                                      String region) {
+        return RequestResources.describedArn(namespace(), described,
+                type -> ec2.heldResources(region, type, List.of(value)).get(value), region, ec2.callerAccountId(),
+                regionResolver::partitionForRegion);
     }
 
     @Override
@@ -257,11 +251,15 @@ public class Ec2StoredResourceArns implements StoredResourceArns {
      * ({@link Ec2Service#launchInstance}), one standing for them all as each holds the same keys; the network interface
      * it makes where it is placed on none, in the subnet, VPC and zone it is placed in; and each volume its image and
      * block device mappings give it, in that zone
-     * ({@link Ec2Service#launchVolumes}); and the instances a CreateFleet request launches ({@link #fleetInstances})
-     * and the volumes its overrides define ({@link #fleetVolumes}). None for another operation, or another type.
+     * ({@link Ec2Service#launchVolumes}); the instances a CreateFleet request launches ({@link #fleetInstances})
+     * and the volumes its overrides define ({@link #fleetVolumes}); and the volume a CreateVolume request makes
+     * ({@link #createdVolume}). None for another operation, or another type.
      */
     @Override
     public List<Object> made(String operation, String type, Map<String, String> request, String region) {
+        if ("ec2:CreateVolume".equals(operation)) {
+            return "volume".equals(type) ? createdVolume(request, region) : List.of();
+        }
         if ("ec2:CreateFleet".equals(operation)) {
             return switch (type) {
                 case "instance" -> fleetInstances(request, region);
@@ -309,6 +307,23 @@ public class Ec2StoredResourceArns implements StoredResourceArns {
                 : launch.taken() == null ? null : launch.taken().getImageId();
         return List.copyOf(ec2.launchVolumes(region, imageId, mappings.get(),
                 placement.map(Ec2Service.LaunchPlacement::availabilityZone).orElse(null)));
+    }
+
+    /**
+     * The volume a CreateVolume request makes, as EC2 will hold it once made ({@link Ec2Service#createdVolume}), of the
+     * parameters its handler reads ({@link Ec2CreateVolumeInputs}); none where the handler refuses a parameter that is
+     * not a number, making none.
+     */
+    private List<Object> createdVolume(Map<String, String> request, String region) {
+        MultivaluedMap<String, String> sent = new MultivaluedHashMap<>();
+        request.forEach(sent::putSingle);
+        Ec2CreateVolumeInputs inputs;
+        try {
+            inputs = Ec2CreateVolumeInputs.from(sent);
+        } catch (NumberFormatException | AwsException expected) {
+            return List.of();
+        }
+        return ec2.createdVolume(region, inputs).<List<Object>>map(List::of).orElse(List.of());
     }
 
     /**

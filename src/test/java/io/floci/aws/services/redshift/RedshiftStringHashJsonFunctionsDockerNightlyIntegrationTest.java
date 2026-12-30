@@ -126,7 +126,7 @@ class RedshiftStringHashJsonFunctionsDockerNightlyIntegrationTest extends Redshi
     }
 
     @Test
-    void sha1ShaAndTextlenAreSynonyms() throws Exception {
+    void sha1AndShaAreSynonyms() throws Exception {
         try (Connection connection = connect(); Statement statement = connection.createStatement()) {
             for (String name : new String[] {"SHA1", "SHA"}) {
                 assertEquals(sha1Hex("Amazon Redshift"), text(statement, name + "('Amazon Redshift')"), name);
@@ -134,13 +134,21 @@ class RedshiftStringHashJsonFunctionsDockerNightlyIntegrationTest extends Redshi
                 assertNull(text(statement, name + "(NULL::text)"), name);
                 assertNull(text(statement, name + "(NULL::pg_catalog.varbyte)"), name);
             }
+        }
+    }
 
-            assertEquals("6", text(statement, "TEXTLEN('cat   ')"));
-            assertEquals("3", text(statement, "TEXTLEN('cat   '::char(6))"));
-            assertEquals("8", text(statement, "TEXTLEN('français')"));
-            assertEquals("9", text(statement, "TEXTLEN(TO_VARBYTE('français', 'utf8'))"));
-            assertNull(text(statement, "TEXTLEN(NULL::text)"));
-            assertNull(text(statement, "TEXTLEN(NULL::pg_catalog.varbyte)"));
+    @Test
+    void charLengthCharacterLengthAndTextlenAreSynonymsOfLen() throws Exception {
+        try (Connection connection = connect(); Statement statement = connection.createStatement()) {
+            for (String name : new String[] {"CHAR_LENGTH", "CHARACTER_LENGTH", "TEXTLEN"}) {
+                assertEquals("6", text(statement, name + "('cat   ')"), name);
+                assertEquals("6", text(statement, name + "('cat   '::varchar(6))"), name);
+                assertEquals("3", text(statement, name + "('cat   '::char(6))"), name);
+                assertEquals("8", text(statement, name + "('français')"), name);
+                assertEquals("9", text(statement, name + "(TO_VARBYTE('français', 'utf8'))"), name);
+                assertNull(text(statement, name + "(NULL::text)"), name);
+                assertNull(text(statement, name + "(NULL::pg_catalog.varbyte)"), name);
+            }
         }
     }
 
