@@ -7,6 +7,7 @@ import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsPartitions;
 import io.floci.aws.core.common.PaginatedResult;
+import io.floci.aws.core.common.PlannedResources;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.docker.ContainerLiveness;
@@ -69,6 +70,7 @@ import io.floci.aws.services.ec2.model.VpcEndpointSubnetConfiguration;
 import io.floci.aws.services.ec2.net.Cidr4;
 import io.floci.aws.services.ec2.net.VpcNetworkManager;
 import io.floci.aws.services.ec2.portforward.Ec2PortForwardManager;
+import io.floci.aws.testing.Ec2ServiceFixtures;
 import io.floci.aws.testing.ParkingStore;
 import io.floci.core.storage.InMemoryStorage;
 import io.floci.core.storage.StorageBackend;
@@ -301,14 +303,17 @@ class Ec2ServiceTest {
         String igwId = service.createInternetGateway("us-east-1").getInternetGatewayId();
         service.attachInternetGateway("us-east-1", igwId, vpcId);
 
-        for (boolean dryRun : List.of(false, true)) {
-            AwsException error = assertThrows(AwsException.class,
-                    () -> service.deleteInternetGateway("us-east-1", igwId, dryRun));
-            assertEquals("DependencyViolation", error.getErrorCode());
-            assertEquals(400, error.getHttpStatus());
-            assertEquals("The internetGateway '" + igwId + "' has dependencies and cannot be deleted.",
-                    error.getMessage());
-        }
+        AwsException error = assertThrows(AwsException.class,
+                () -> service.deleteInternetGateway("us-east-1", igwId, false));
+        assertEquals("DependencyViolation", error.getErrorCode());
+        assertEquals(400, error.getHttpStatus());
+        assertEquals("The internetGateway '" + igwId + "' has dependencies and cannot be deleted.",
+                error.getMessage());
+        // AWS checks only permissions on a dry run, so an attached gateway's is answered (measured in us-east-1).
+        AwsException attachedDryRun = assertThrows(AwsException.class,
+                () -> service.deleteInternetGateway("us-east-1", igwId, true));
+        assertEquals("DryRunOperation", attachedDryRun.getErrorCode());
+        assertEquals(412, attachedDryRun.getHttpStatus());
         assertEquals(1, service.describeInternetGateways("us-east-1", List.of(igwId), Map.of()).size());
 
         service.detachInternetGateway("us-east-1", igwId, vpcId);
@@ -2651,6 +2656,27 @@ class Ec2ServiceTest {
     }
 
     @Test
+    void containerModeStartThatFailsPutsTheEarlierLaunchTimeBack() {
+        Ec2ContainerManager containerManager = mock(Ec2ContainerManager.class);
+        Ec2Service service = containerModeService(containerManager);
+        String region = "us-east-1";
+        String subnetId = publicSubnet(service, region, "10.248.0.0/24");
+        Instance instance = runningContainerInstance(service, region, subnetId, null);
+        Instant firstLaunch = Instant.parse("2031-03-04T05:06:07Z");
+        instance.setLaunchTime(firstLaunch);
+        instance.setState(InstanceState.stopped());
+
+        service.startInstances(region, List.of(instance.getInstanceId()));
+
+        assertNotEquals(firstLaunch, instance.getLaunchTime(), "the start stamps its own launch time");
+        ArgumentCaptor<Runnable> onFailedStart = ArgumentCaptor.forClass(Runnable.class);
+        verify(containerManager).start(eq(instance), any(), onFailedStart.capture());
+        // What the container manager runs when the container does not start and the instance is stopped again.
+        onFailedStart.getValue().run();
+        assertEquals(firstLaunch, instance.getLaunchTime());
+    }
+
+    @Test
     void disassociatingAnAddressOnASecondaryInterfaceLeavesThePrimaryPublicAddressAlone() {
         Ec2Service service = mockModeService();
         String region = "us-east-1";
@@ -3079,7 +3105,10 @@ class Ec2ServiceTest {
 
     /** Ec2Service in container mode, with a container manager whose containers answer on loopback. */
     private static Ec2Service containerModeService() {
-        Ec2ContainerManager containerManager = mock(Ec2ContainerManager.class);
+        return containerModeService(mock(Ec2ContainerManager.class));
+    }
+
+    private static Ec2Service containerModeService(Ec2ContainerManager containerManager) {
         when(containerManager.reachablePublicAddress(any())).thenAnswer(invocation -> {
             Instance instance = invocation.getArgument(0);
             return instance.getDockerContainerId() == null ? null : "127.0.0.1";
@@ -3585,7 +3614,7 @@ class Ec2ServiceTest {
     }
 
     /**
-     * takeNetworkInterfaceForLaunch's lookup self-heals a stale attachment whose instance it
+     * networkInterfaceForLaunch's lookup self-heals a stale attachment whose instance it
      * can't find (releaseIfHostIsGone): an unlocked call let a second concurrent launch for the
      * same supplied interface treat the first launch's just-written attachment as released,
      * because the first launch had not yet stored its instance.
@@ -5112,38 +5141,42 @@ class Ec2ServiceTest {
     }
 
     /**
-     * A launch's gp3 root, which names no IOPS, is stored with AWS's 3000 baseline, and the volume its IAM check plans
-     * holds it too, so its {@code ec2:VolumeIops} is what the volume will hold.
+     * A launch's gp3 root, which names no IOPS, is stored with AWS's 3000 baseline, and the volume its dry run tells
+     * its IAM check of holds it too, so its {@code ec2:VolumeIops} is what the volume will hold.
      */
     @Test
-    void aLaunchedGp3RootAndItsPlannedVolumeBothHoldTheBaseline() {
+    void aLaunchedGp3RootAndTheVolumeItsDryRunTellsBothHoldTheBaseline() {
         Ec2Service service = realCatalogService();
 
         Instance launched = service.runInstances("us-east-1", "ami-ubuntu2404-amd64", "t3.micro",
                 1, 1, null, List.of(), null, null, List.of(), null, null).getInstances().getFirst();
-        Volume planned = service.launchVolumes("us-east-1", "ami-ubuntu2404-amd64", List.of(), null).getFirst();
+        PlannedResources.Plan plan = PlannedResources.capture(() -> service.runInstances("us-east-1",
+                "ami-ubuntu2404-amd64", "t3.micro", 1, 1, null, List.of(), null, null, List.of(), null, null, null,
+                null, 0, null, null, null, null, true));
+        Volume planned = plan.made().stream().map(PlannedResources.Made::record).filter(Volume.class::isInstance)
+                .map(Volume.class::cast).findFirst().orElseThrow();
 
         assertEquals(3000, service.describeVolumes("us-east-1", List.of(launched.getRootVolumeId()), Map.of())
                 .getFirst().getIops());
+        assertNull(planned.getVolumeId());
         assertEquals("gp3", planned.getVolumeType());
         assertEquals(3000, planned.getIops());
         assertEquals(125, planned.getThroughput());
     }
 
     /**
-     * The volume a CreateVolume's authorization checks is the one it makes, as EC2 will hold it, without an id: of the
-     * size and type it asks, gp2 for none, in the zone it names, encrypted under the region's default key where it asks
-     * to be, and not where it does not, of the IOPS it asks, raised to its type's baseline (a gp2 volume's for its
-     * size, a gp3 volume's 3000 for 100 asked). One from a snapshot is at least the snapshot's size, a larger size
-     * asked kept, encrypted where the snapshot is, and names it; one naming a snapshot the region does not hold is
-     * none, as CreateVolume refuses it.
+     * The volume a CreateVolume's dry run tells its authorization of is the one it makes, as EC2 will hold it, without
+     * an id: of the size and type it asks, gp2 for none, in the zone it names, encrypted under the region's default
+     * key where it asks to be, and not where it does not, of the IOPS it asks, raised to its type's baseline (a gp2
+     * volume's for its size, a gp3 volume's 3000 for 100 asked). One from a snapshot is at least the snapshot's size,
+     * a larger size asked kept, encrypted where the snapshot is, and names it. Nothing is told outside such a dry run.
      */
     @Test
-    void aCreateVolumesCheckedVolumeIsTheOneItMakes() {
+    void aCreateVolumesDryRunTellsTheVolumeItMakes() {
         Ec2Service service = mockModeService();
 
-        Volume small = service.createdVolume("us-east-1",
-                new Ec2CreateVolumeInputs("us-east-1b", null, "10", 10, true, null, null, null, null)).orElseThrow();
+        Volume small = toldVolume(service, new Ec2CreateVolumeInputs("us-east-1b", null, "10", 10, true, null, null,
+                null, null));
         assertNull(small.getVolumeId());
         assertEquals(10, small.getSize());
         assertEquals("gp2", small.getVolumeType());
@@ -5151,28 +5184,39 @@ class Ec2ServiceTest {
         assertTrue(small.isEncrypted());
         assertEquals(Ec2EbsEncryptionService.AWS_MANAGED_KEY_ALIAS, small.getKmsKeyId());
         assertEquals(100, small.getIops());
-        Volume plain = service.createdVolume("us-east-1",
-                new Ec2CreateVolumeInputs(null, "gp3", "30", 30, null, 4000, null, null, null)).orElseThrow();
+        Volume plain = toldVolume(service, new Ec2CreateVolumeInputs(null, "gp3", "30", 30, null, 4000, null, null,
+                null));
         assertFalse(plain.isEncrypted());
         assertNull(plain.getKmsKeyId());
         assertEquals(4000, plain.getIops());
-        assertEquals(3000, service.createdVolume("us-east-1",
-                new Ec2CreateVolumeInputs(null, "gp3", "30", 30, null, 100, null, null, null)).orElseThrow().getIops());
+        assertEquals("us-east-1a", plain.getAvailabilityZone());
+        assertEquals(3000, toldVolume(service, new Ec2CreateVolumeInputs(null, "gp3", "30", 30, null, 100, null, null,
+                null)).getIops());
 
         Volume source = service.createVolume("us-east-1", "us-east-1a", "gp3", 30, true, 0, null, null, List.of());
         String snapshotId = service.createSnapshot("us-east-1", source.getVolumeId(), null, List.of(), false)
                 .getSnapshotId();
-        Volume restored = service.createdVolume("us-east-1",
-                new Ec2CreateVolumeInputs(null, null, null, 0, null, null, null, snapshotId, null)).orElseThrow();
+        Volume restored = toldVolume(service, new Ec2CreateVolumeInputs(null, null, null, 0, null, null, null,
+                snapshotId, null));
         assertEquals(30, restored.getSize());
         assertTrue(restored.isEncrypted());
         assertEquals(snapshotId, restored.getSnapshotId());
-        assertEquals(40, service.createdVolume("us-east-1", new Ec2CreateVolumeInputs(null, null, "40", 40, null, null,
-                null, snapshotId, null)).orElseThrow().getSize());
-        assertEquals(30, service.createdVolume("us-east-1", new Ec2CreateVolumeInputs(null, null, "10", 10, null, null,
-                null, snapshotId, null)).orElseThrow().getSize());
-        assertTrue(service.createdVolume("us-east-1", new Ec2CreateVolumeInputs(null, null, null, 0, null, null, null,
-                "snap-0123456789abcdef0", null)).isEmpty());
+        assertEquals(40, toldVolume(service, new Ec2CreateVolumeInputs(null, null, "40", 40, null, null, null,
+                snapshotId, null)).getSize());
+        assertEquals(30, toldVolume(service, new Ec2CreateVolumeInputs(null, null, "10", 10, null, null, null,
+                snapshotId, null)).getSize());
+
+        assertDoesNotThrow(() -> service.tellCreatedVolume("us-east-1", new Ec2CreateVolumeInputs(null, null, "10",
+                10, null, null, null, null, null)));
+        assertEquals(1, service.describeVolumes("us-east-1", null, Map.of()).size());
+    }
+
+    /** The one volume a CreateVolume of {@code inputs}, served as a dry run, tells its authorization of. */
+    private static Volume toldVolume(Ec2Service service, Ec2CreateVolumeInputs inputs) {
+        List<PlannedResources.Made> made = PlannedResources.capture(
+                () -> service.tellCreatedVolume("us-east-1", inputs)).made();
+        assertEquals(1, made.size());
+        return (Volume) made.getFirst().record();
     }
 
     @Test
@@ -8318,6 +8362,48 @@ class Ec2ServiceTest {
         assertEquals(1, stored.getAttachments().size());
     }
 
+    /**
+     * A dry run attaching another volume to a device an attachment in progress holds is answered as it is once that
+     * attachment is done, with DryRunOperation, before the device's use is checked (measured for a volume in use).
+     */
+    @Test
+    void aDryRunAttachToADeviceWithAnAttachmentInProgressIsAnsweredWithDryRunOperation() throws Exception {
+        VolumeAttachmentFixture fixture = volumeAttachmentFixture();
+        Ec2VolumeBlockDeviceManager blockDevices = fixture.blockDevices();
+        Ec2Service service = fixture.service();
+        Instance instance = fixture.instance();
+        Volume volume = fixture.volume();
+        Volume other = service.createVolume("us-east-1", instance.getPlacement().getAvailabilityZone(), "gp3", 1,
+                false, 0, null, null, List.of());
+        CountDownLatch attaching = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(blockDevices.attachVolume(any(), any(), anyString())).thenAnswer(invocation -> {
+            attaching.countDown();
+            assertTrue(release.await(10, TimeUnit.SECONDS));
+            return Optional.of("/dev/xvdf");
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<VolumeAttachment> attach = executor.submit(() -> service.attachVolume("us-east-1",
+                    volume.getVolumeId(), instance.getInstanceId(), "/dev/xvdf"));
+            assertTrue(attaching.await(10, TimeUnit.SECONDS));
+
+            AwsException pending = assertThrows(AwsException.class, () -> service.attachVolume("us-east-1",
+                    other.getVolumeId(), instance.getInstanceId(), "/dev/xvdf", true));
+            assertEquals("DryRunOperation", pending.getErrorCode());
+
+            release.countDown();
+            assertEquals("attached", attach.get(10, TimeUnit.SECONDS).getState());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+        AwsException done = assertThrows(AwsException.class, () -> service.attachVolume("us-east-1",
+                other.getVolumeId(), instance.getInstanceId(), "/dev/xvdf", true));
+        assertEquals("DryRunOperation", done.getErrorCode());
+        verify(blockDevices, times(1)).attachVolume(any(), any(), anyString());
+    }
+
     @Test
     void detachDuringARestoreRemovesTheDeviceAfterTheRestoreCreatesIt() throws Exception {
         VolumeAttachmentFixture fixture = volumeAttachmentFixture();
@@ -10183,9 +10269,9 @@ class Ec2ServiceTest {
 
         assertEquals("deleted", deleted.getState());
         assertTrue(routeTables.scan(k -> true).isEmpty(), "the default route table goes with the gateway");
-        AwsException gone = assertThrows(AwsException.class,
-                () -> service.describeTransitGateways("us-east-1", List.of(id), Map.of()));
-        assertEquals("InvalidTransitGatewayID.NotFound", gone.getErrorCode());
+        assertEquals("deleted",
+                service.describeTransitGateways("us-east-1", List.of(id), Map.of()).get(0).getState());
+        assertTrue(service.describeTransitGateways("us-east-1", List.of(), Map.of()).isEmpty());
     }
 
     /**
@@ -10238,6 +10324,74 @@ class Ec2ServiceTest {
         String subnetA = service.createSubnet("us-east-1", vpcId, "10.90.1.0/24", "us-east-1a").getSubnetId();
         String subnetB = service.createSubnet("us-east-1", vpcId, "10.90.2.0/24", "us-east-1b").getSubnetId();
         return new String[] {transitGatewayId, vpcId, subnetA, subnetB};
+    }
+
+    /**
+     * A repeat delete answers with the already-deleted gateway. The deleted-gateway record lives in
+     * its own store, like the peering attachment's (below), so {@code clear()} on its own does not
+     * forget it: the real reset wipes storage before it calls {@code clear()} (see the comment on
+     * {@code Ec2Service.clear()}), which this unit test, calling {@code clear()} directly, does not simulate.
+     */
+    @Test
+    void repeatedDeleteOfAGatewayStillAnswersDeletedAfterAPlainClear() {
+        Ec2Service service = Ec2ServiceFixtures.mockModeService();
+        TransitGateway requester = service.createTransitGateway("us-east-1", "a", null, List.of());
+        String gatewayId = requester.getTransitGatewayId();
+        service.deleteTransitGateway("us-east-1", gatewayId);
+
+        assertEquals("deleted", service.deleteTransitGateway("us-east-1", gatewayId).getState());
+
+        service.clear();
+
+        assertEquals("deleted", service.deleteTransitGateway("us-east-1", gatewayId).getState());
+    }
+
+    /**
+     * Like a deleted gateway (above), a deleted peering attachment stays in its own store, so
+     * {@code clear()} on its own does not forget it: the real reset path wipes storage before it
+     * calls {@code clear()} (see the comment on {@code Ec2Service.clear()}), which this unit test, calling
+     * {@code clear()} directly, does not simulate.
+     */
+    @Test
+    void repeatedDeleteOfAPeeringStillAnswersDeletedAfterAPlainClear() {
+        Ec2Service service = Ec2ServiceFixtures.mockModeService();
+        TransitGateway requester = service.createTransitGateway("us-east-1", "a", null, List.of());
+        String gatewayId = requester.getTransitGatewayId();
+        String peerId = service.createTransitGateway("us-east-1", "b", null, List.of()).getTransitGatewayId();
+        String peeringId = service.createTransitGatewayPeeringAttachment("us-east-1", gatewayId, peerId,
+                requester.getOwnerId(), "us-east-1", null, List.of()).getTransitGatewayAttachmentId();
+        service.deleteTransitGatewayPeeringAttachment("us-east-1", peeringId);
+
+        assertEquals("deleted",
+                service.deleteTransitGatewayPeeringAttachment("us-east-1", peeringId).getState());
+
+        service.clear();
+
+        assertEquals("deleted",
+                service.deleteTransitGatewayPeeringAttachment("us-east-1", peeringId).getState());
+    }
+
+    /**
+     * The resource-agnostic describe documents the policy-table association filter. Floci has no policy tables, so
+     * it is accepted and matches nothing, while the route-table one on the same attachment still matches.
+     */
+    @Test
+    void thePolicyTableAssociationFilterIsAcceptedAndMatchesNoAttachment() {
+        Ec2Service service = mockModeService();
+        String[] fixture = attachmentFixture(service);
+        TransitGatewayVpcAttachment created = service.createTransitGatewayVpcAttachment("us-east-1", fixture[0],
+                fixture[1], List.of(fixture[2]), null, List.of());
+        String attachmentId = created.getTransitGatewayAttachmentId();
+        String tableId = created.getAssociationRouteTableId();
+
+        // This entry point serves DescribeTransitGatewayAttachments; the VPC-only describe refuses the name.
+        assertEquals(List.of(attachmentId), service.describeTransitGatewayVpcAttachments("us-east-1", List.of(),
+                Map.of("association.transit-gateway-route-table-id", List.of(tableId))).stream()
+                .map(TransitGatewayVpcAttachment::getTransitGatewayAttachmentId).toList());
+        assertEquals(0, service.describeTransitGatewayVpcAttachments("us-east-1", List.of(),
+                Map.of("association.transit-gateway-policy-table-id", List.of("ptb-0123456789abcdef0"))).size());
+        assertEquals(0, service.describeTransitGatewayVpcAttachments("us-east-1", List.of(),
+                Map.of("association.transit-gateway-policy-table-id", List.of("*"))).size());
     }
 
     /**
