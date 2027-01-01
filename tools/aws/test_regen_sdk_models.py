@@ -201,12 +201,37 @@ def test_a_shape_named_as_a_scalar_type_is_refused():
         r.reduce(model({"Put": operation("In")}, shapes))
 
 
+def test_a_json_model_keeps_the_outputs_and_names_the_errors_an_operation_gives():
+    shapes = {
+        "Answer": {"type": "structure", "members": {"Item": {"shape": "Item"}, "KMSKeyId": {"shape": "Text"}}},
+        "Item": {"type": "structure", "members": {"Text": {"shape": "Text"}}}, "Text": {"type": "string"},
+        "NotFound": {"type": "structure", "exception": True}, "DBGoneFault": {"type": "structure", "exception": True},
+        "Unused": {"type": "structure", "exception": True}}
+    get = {**operation(), "output": {"shape": "Answer"}, "errors": [{"shape": "NotFound"}, {"shape": "DBGoneFault"}]}
+    reduced = r.reduce(model({"GetThing": get}, shapes))
+
+    assert reduced["operations"] == {"getThing": {"output": "Answer"}}
+    assert reduced["shapes"] == {
+        "Answer": {"type": "structure", "members": {"Item": {"shape": "Item"},
+                                                    "KMSKeyId": {"shape": "string", "sdkName": "KmsKeyId"}}},
+        "Item": {"type": "structure", "members": {"Text": {"shape": "string"}}}}
+    assert reduced["errors"] == {"DBGoneFault": "DbGoneException", "NotFound": "NotFoundException"}
+
+
+def test_a_model_of_a_protocol_whose_responses_are_not_read_has_no_outputs():
+    get = {**operation(), "output": {"shape": "Answer"}, "errors": [{"shape": "Answer"}]}
+    reduced = r.reduce(model({"GetThing": get}, {"Answer": {"type": "structure"}}, protocol="query"))
+
+    assert reduced["operations"] == {"getThing": {}}
+    assert "errors" not in reduced
+
+
 def test_a_file_holds_one_operation_or_shape_a_line_and_reads_back():
     reduced = r.reduce(model({"PutThing": operation("PutRequest")}, SHAPES))
     text = r.render(reduced)
 
     assert json.loads(text) == reduced
-    assert len(text.splitlines()) == 7 + len(reduced["operations"]) + len(reduced["shapes"])
+    assert len(text.splitlines()) == 9 + len(reduced["operations"]) + len(reduced["shapes"])
 
 
 def test_check_names_a_stale_file_and_a_file_of_no_model(tmp_path, monkeypatch):
@@ -256,6 +281,24 @@ def test_a_copy_request_of_s3_also_takes_the_new_names_of_the_sdk():
         "CopySource": {"shape": "string"}}
 
 
+def test_an_operation_carries_its_sdk_name_where_it_is_not_the_models():
+    operations = r.reduce(model({"PutDBThing": operation(), "PutThing": operation()}, {}))["operations"]
+
+    assert operations == {"putDBThing": {"sdkName": "PutDbThing"}, "putThing": {}}
+
+
+def test_a_streamed_member_and_a_document_are_marked():
+    shapes = {"In": {"type": "structure", "members": {
+        "Body": {"shape": "Bytes", "streaming": True}, "Stream": {"shape": "Streamed"}, "Any": {"shape": "Any"}}},
+        "Bytes": {"type": "blob"}, "Streamed": {"type": "blob", "streaming": True},
+        "Any": {"type": "structure", "members": {}, "document": True}}
+
+    kept = r.reduce(model({"Put": operation("In")}, shapes))["shapes"]
+    assert kept["In"]["members"] == {"Body": {"shape": "blob", "streaming": True},
+                                     "Stream": {"shape": "blob", "streaming": True}, "Any": {"shape": "Any"}}
+    assert kept["Any"] == {"type": "structure", "members": {}, "document": True}
+
+
 def test_a_model_is_kept_when_floci_serves_the_scope_its_requests_are_signed_with():
     models = {"byPrefix": model({}, {}, endpointPrefix="a"),
               "bySigningName": model({}, {}, endpointPrefix="api.b", signingName="b"),
@@ -282,3 +325,14 @@ def test_a_cbor_model_is_left_out_when_the_catalog_does_not_route_its_target_pre
     models = {"svc": model({}, {}, endpointPrefix="svc", protocol="smithy-rpc-v2-cbor", targetPrefix="Svc_1")}
 
     assert r.written(models, {"svc"}, {"Svc_10"}) == {}
+
+
+def test_an_action_that_answers_with_an_event_stream_is_marked_and_has_no_output():
+    shapes = {"Answer": {"type": "structure", "members": {"Events": {"shape": "Events"}}},
+              "Events": {"type": "structure", "eventstream": True, "members": {"Text": {"shape": "Text"}}},
+              "Text": {"type": "string"}}
+    get = {**operation(), "output": {"shape": "Answer"}}
+    reduced = r.reduce(model({"GetThing": get}, shapes))
+
+    assert reduced["operations"] == {"getThing": {"eventStream": True}}
+    assert reduced["shapes"] == {}

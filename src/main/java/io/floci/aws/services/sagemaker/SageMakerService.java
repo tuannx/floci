@@ -12,6 +12,7 @@ import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.sagemaker.SageMakerTrainingRunner.InterruptedContainer;
 import io.floci.aws.services.sagemaker.model.SageMakerEntities.EndpointConfigResource;
 import io.floci.aws.services.sagemaker.model.SageMakerEntities.EndpointResource;
 import io.floci.aws.services.sagemaker.model.SageMakerEntities.ModelResource;
@@ -381,6 +382,7 @@ public class SageMakerService {
                 validateS3Uri(text(s3DataSource, "S3Uri"), "InputDataConfig[].DataSource.S3DataSource.S3Uri");
             }
         }
+        SageMakerRequestShapes.checkTrainingEnvironment(request.get("Environment"));
         TrainingJobResource job = new TrainingJobResource();
         job.trainingJobName = name;
         job.trainingJobArn = arn(region, "training-job/" + name);
@@ -392,6 +394,7 @@ public class SageMakerService {
         job.algorithmSpecification = map(request.path("AlgorithmSpecification"));
         job.inputDataConfig = listMap(request.path("InputDataConfig"));
         job.outputDataConfig = map(request.path("OutputDataConfig"));
+        job.environment = stringMap(request.path("Environment"));
         job.resourceConfig = map(request.path("ResourceConfig"));
         job.stoppingCondition = map(request.path("StoppingCondition"));
         job.hyperParameters = stringMap(request.path("HyperParameters"));
@@ -432,6 +435,9 @@ public class SageMakerService {
             ma.put("S3ModelArtifacts", job.modelArtifactsS3ModelArtifacts);
             out.set("ModelArtifacts", ma);
         }
+        if (!job.environment.isEmpty()) {
+            out.set("Environment", mapper.valueToTree(job.environment));
+        }
         return out;
     }
 
@@ -467,13 +473,12 @@ public class SageMakerService {
     public synchronized ObjectNode stopTrainingJob(JsonNode request, String region) {
         String name = required(request, "TrainingJobName");
         TrainingJobResource job = trainingJob(region, name).orElseThrow(() -> validation("Could not find training job \"" + name + "\"."));
-        // AWS only transitions InProgress/Stopping jobs; a job already in a terminal state is
-        // left as-is rather than relabeled "Stopped" out from under its real outcome.
-        if ("InProgress".equals(job.trainingJobStatus) || "Stopping".equals(job.trainingJobStatus)) {
+        // A job already in a terminal state is left as-is rather than relabeled "Stopped" out
+        // from under its real outcome. The runner ends the job once its container has stopped.
+        if ("InProgress".equals(job.trainingJobStatus)) {
             trainingRunner.stop(job);
-            job.trainingJobStatus = "Stopped";
-            job.secondaryStatus = "Stopped";
-            job.trainingEndTime = nowMillis();
+            job.trainingJobStatus = "Stopping";
+            job.secondaryStatus = "Stopping";
             trainingJobStore.put(regionKey(region, name), job);
         }
         return mapper.createObjectNode();
@@ -580,6 +585,7 @@ public class SageMakerService {
     }
 
     /**
+     * Training workers do not survive a restart. Finish interrupted jobs before returning so waiters can exit.
      * Brings the persisted endpoints back after Floci restarts. Shutdown stops their containers
      * ({@link SageMakerEndpointManager#stopManagedContainers}), so an endpoint stored {@code InService}, or still
      * {@code Creating}, has nothing behind it. Each goes back to {@code Creating} and is started again from its
@@ -589,6 +595,11 @@ public class SageMakerService {
      * container. Every endpoint is tried, and the ones that could not be restored are thrown together at the end.
      */
     public synchronized void restorePersistedRuntime() {
+        try {
+            finishInterruptedTrainingJobs();
+        } catch (RuntimeException e) {
+            LOG.error("Failed to restore persisted SageMaker training jobs at startup", e);
+        }
         if (endpointStore instanceof AccountAwareStorageBackend<EndpointResource> aware) {
             // Records from before stores were account-scoped belong to the default account; move them there, so the
             // restore writes and deletes the records the store reads.
@@ -612,6 +623,55 @@ public class SageMakerService {
         }
         if (failure != null) {
             throw failure;
+        }
+    }
+
+    private void finishInterruptedTrainingJobs() {
+        if (trainingJobStore instanceof AccountAwareStorageBackend<TrainingJobResource> aware) {
+            aware.moveLegacyEntriesToTheDefaultAccount();
+        }
+        List<InterruptedContainer> pending = new ArrayList<>();
+        for (AccountEntry<TrainingJobResource> entry : AccountAwareStorageBackend.entriesInEveryAccount(
+                trainingJobStore, regionResolver.getDefaultAccountId(), key -> true)) {
+            TrainingJobResource job = entry.value();
+            boolean stopping = "Stopping".equals(job.trainingJobStatus);
+            if (stopping || "InProgress".equals(job.trainingJobStatus)) {
+                job.trainingJobStatus = stopping ? "Stopped" : "Failed";
+                job.secondaryStatus = job.trainingJobStatus;
+                if (!stopping) {
+                    job.failureReason = "Floci restarted before the training job finished.";
+                }
+                job.trainingEndTime = nowMillis();
+                job.restartCleanupPending = job.containerId != null;
+                try {
+                    putInAccount(trainingJobStore, entry.accountId(), entry.key(), job);
+                } catch (RuntimeException e) {
+                    LOG.errorv(e, "Could not save interrupted training job {0} in account {1}",
+                            entry.key(), entry.accountId());
+                    continue;
+                }
+            }
+            if (job.restartCleanupPending && job.containerId != null) {
+                pending.add(new InterruptedContainer(entry.accountId(), entry.key(), job.containerId));
+            }
+        }
+        if (!pending.isEmpty()) {
+            trainingRunner.cleanupAfterRestart(pending, this);
+        }
+    }
+
+    synchronized void confirmTrainingCleanup(InterruptedContainer container) {
+        // A reset may have removed the job or replaced it while Docker was stopping its container.
+        try {
+            TrainingJobResource job = getInAccount(trainingJobStore, container.accountId(), container.key()).orElse(null);
+            if (job != null && job.restartCleanupPending && container.id().equals(job.containerId)) {
+                job.containerId = null;
+                job.restartCleanupPending = false;
+                putInAccount(trainingJobStore, container.accountId(), container.key(), job);
+            }
+        } catch (RuntimeException e) {
+            LOG.errorv(e, "Could not record container removal for training job {0} in account {1}",
+                    container.key(), container.accountId());
         }
     }
 

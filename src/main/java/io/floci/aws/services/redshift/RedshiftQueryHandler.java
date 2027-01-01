@@ -13,10 +13,12 @@ import io.floci.aws.services.redshift.model.Cluster;
 import io.floci.aws.services.redshift.model.ClusterParameterGroup;
 import io.floci.aws.services.redshift.model.ClusterSubnetGroup;
 import io.floci.aws.services.redshift.model.EndpointAccess;
+import io.floci.aws.services.redshift.model.EndpointAuthorization;
 import io.floci.aws.services.redshift.model.EventSubscription;
 import io.floci.aws.services.redshift.model.Integration;
 import io.floci.aws.services.redshift.model.Parameter;
 import io.floci.aws.services.redshift.model.RedshiftEvent;
+import io.floci.aws.services.redshift.model.ResizeStatus;
 import io.floci.aws.services.redshift.model.ScheduledAction;
 import io.floci.aws.services.redshift.model.Snapshot;
 import io.floci.aws.services.redshift.model.SnapshotCopyGrant;
@@ -117,6 +119,16 @@ public class RedshiftQueryHandler {
             Integer automatedRetention = parseOptionalInteger(params, "AutomatedSnapshotRetentionPeriod");
             String parameterGroupName = params.getFirst("ClusterParameterGroupName");
             boolean hasParameterGroup = parameterGroupName != null && !parameterGroupName.isBlank();
+            String clusterType = params.getFirst("ClusterType");
+            Integer numberOfNodes = parseOptionalInteger(params, "NumberOfNodes");
+            String normalizedClusterType = RedshiftService.validateClusterTopology(
+                    clusterType, numberOfNodes, "InvalidParameterValue");
+            if (RedshiftService.CLUSTER_TYPE_MULTI_NODE.equals(normalizedClusterType) && numberOfNodes == null) {
+                throw new AwsException("InvalidParameterValue",
+                        "NumberOfNodes is required when ClusterType is multi-node", 400);
+            }
+            Integer resolvedNodes = RedshiftService.CLUSTER_TYPE_SINGLE_NODE.equals(normalizedClusterType)
+                    ? Integer.valueOf(1) : numberOfNodes;
             if (hasParameterGroup) {
                 // Refused before the cluster is created, as Redshift refuses a CreateCluster naming no group.
                 service.describeClusterParameterGroups(parameterGroupName);
@@ -126,10 +138,10 @@ public class RedshiftQueryHandler {
                     ? service.createClusterWithManagedMasterPassword(identifier, nodeType, masterUsername,
                             clusterSubnetGroupName, vpcSecurityGroupIds, iamRoleArns,
                             params.getFirst("MasterPasswordSecretKmsKeyId"), region, defaultIamRoleArn,
-                            automatedRetention, tags)
+                            automatedRetention, tags, resolvedNodes)
                     : service.createCluster(identifier, nodeType, masterUsername, masterUserPassword,
                             clusterSubnetGroupName, vpcSecurityGroupIds, iamRoleArns, defaultIamRoleArn,
-                            automatedRetention, tags);
+                            automatedRetention, tags, resolvedNodes);
             String multiAz = params.getFirst("MultiAZ");
             if (hasParameterGroup || multiAz != null) {
                 try {
@@ -159,12 +171,16 @@ public class RedshiftQueryHandler {
         }
         case "DescribeClusters" -> {
             String identifier = params.getFirst("ClusterIdentifier");
-            List<Cluster> clusters = service.describeClusters(identifier);
+            PaginatedResult<Cluster> page = service.describeClusters(identifier,
+                    intParam(params, "MaxRecords"), params.getFirst("Marker"));
             XmlBuilder xmlBuilder = new XmlBuilder()
                     .start("DescribeClustersResponse")
-                      .start("DescribeClustersResult")
-                        .start("Clusters");
-            for (Cluster cluster : clusters) {
+                      .start("DescribeClustersResult");
+            if (page.nextToken() != null) {
+                xmlBuilder.elem("Marker", page.nextToken());
+            }
+            xmlBuilder.start("Clusters");
+            for (Cluster cluster : page.items()) {
                 xmlBuilder.raw(buildClusterXml(cluster));
             }
             String xml = xmlBuilder
@@ -332,8 +348,9 @@ public class RedshiftQueryHandler {
             RestoredSnapshot snapshot = resolveSnapshot(snapshotIdentifier,
                     params.getFirst("SnapshotClusterIdentifier"), snapshotArn, authorizationHeader);
             String ownerAccount = snapshot.owner() != null ? snapshot.owner() : params.getFirst("OwnerAccount");
+            Integer numberOfNodes = parseOptionalInteger(params, "NumberOfNodes");
             Cluster cluster = service.restoreFromClusterSnapshot(clusterIdentifier, snapshot.name(),
-                    snapshot.cluster(), nodeType, ownerAccount);
+                    snapshot.cluster(), nodeType, ownerAccount, numberOfNodes);
             String xml = new XmlBuilder()
                     .start("RestoreFromClusterSnapshotResponse")
                       .start("RestoreFromClusterSnapshotResult")
@@ -983,6 +1000,22 @@ public class RedshiftQueryHandler {
         case "DescribeEndpointAccess" -> {
             return describeEndpointAccessResponse(params);
         }
+        case "AuthorizeEndpointAccess" -> {
+            EndpointAuthorization authorization = endpointAccess.authorizeEndpointAccess(
+                    params.getFirst("ClusterIdentifier"), params.getFirst("Account"),
+                    memberList(params, "VpcIds"));
+            return endpointAuthorizationResponse(action, authorization);
+        }
+        case "RevokeEndpointAccess" -> {
+            boolean force = Boolean.TRUE.equals(booleanParam(params, "Force"));
+            EndpointAuthorization authorization = endpointAccess.revokeEndpointAccess(
+                    params.getFirst("ClusterIdentifier"), params.getFirst("Account"),
+                    memberList(params, "VpcIds"), force);
+            return endpointAuthorizationResponse(action, authorization);
+        }
+        case "DescribeEndpointAuthorization" -> {
+            return describeEndpointAuthorizationResponse(params);
+        }
         case "CreateSnapshotSchedule" -> {
             Map<String, String> tags = parseTags(params);
             boolean dryRun = Boolean.TRUE.equals(booleanParam(params, "DryRun"));
@@ -1038,6 +1071,7 @@ public class RedshiftQueryHandler {
             if (clusterIdentifier == null || clusterIdentifier.isBlank()) {
                 throw new AwsException("InvalidParameterValue", "ClusterIdentifier is required", 400);
             }
+            String clusterType = params.getFirst("ClusterType");
             String nodeType = params.getFirst("NodeType");
             Integer numberOfNodes = parseOptionalInteger(params, "NumberOfNodes");
             String masterUserPassword = params.getFirst("MasterUserPassword");
@@ -1045,13 +1079,10 @@ public class RedshiftQueryHandler {
             List<String> vpcSecurityGroupIds = memberList(params, "VpcSecurityGroupIds");
             String multiAz = params.getFirst("MultiAZ");
             Integer automatedRetention = parseOptionalInteger(params, "AutomatedSnapshotRetentionPeriod");
-            Cluster cluster = automatedRetention == null
-                    ? service.modifyCluster(clusterIdentifier, nodeType, numberOfNodes,
-                            masterUserPassword, clusterParameterGroupName, vpcSecurityGroupIds,
-                            multiAz == null ? null : Boolean.parseBoolean(multiAz))
-                    : service.modifyCluster(clusterIdentifier, nodeType, numberOfNodes,
-                            masterUserPassword, clusterParameterGroupName, vpcSecurityGroupIds,
-                            multiAz == null ? null : Boolean.parseBoolean(multiAz), automatedRetention);
+            Boolean parsedMultiAz = multiAz == null ? null : Boolean.parseBoolean(multiAz);
+            Cluster cluster = service.modifyCluster(clusterIdentifier, nodeType, numberOfNodes,
+                    masterUserPassword, clusterParameterGroupName, vpcSecurityGroupIds,
+                    parsedMultiAz, automatedRetention, clusterType);
             String xml = new XmlBuilder()
                     .start("ModifyClusterResponse")
                       .start("ModifyClusterResult")
@@ -1150,6 +1181,41 @@ public class RedshiftQueryHandler {
         case "DisableLogging" -> {
             String clusterIdentifier = requireParam(params, "ClusterIdentifier");
             return loggingStatusResponse(action, service.disableLogging(clusterIdentifier));
+        }
+        case "ResizeCluster" -> {
+            String clusterIdentifier = requireParam(params, "ClusterIdentifier");
+            String clusterType = params.getFirst("ClusterType");
+            String nodeType = params.getFirst("NodeType");
+            Integer numberOfNodes = parseOptionalInteger(params, "NumberOfNodes");
+            Boolean classic = booleanParam(params, "Classic");
+            Cluster cluster = service.resizeCluster(clusterIdentifier, clusterType, nodeType, numberOfNodes, classic);
+            String xml = new XmlBuilder()
+                    .start("ResizeClusterResponse", AwsNamespaces.REDSHIFT)
+                      .start("ResizeClusterResult")
+                        .raw(buildClusterXml(cluster))
+                      .end("ResizeClusterResult")
+                      .start("ResponseMetadata")
+                        .elem("RequestId", "test-req-id")
+                      .end("ResponseMetadata")
+                    .end("ResizeClusterResponse")
+                    .build();
+            return Response.ok(xml).type(MediaType.APPLICATION_XML).build();
+        }
+        case "DescribeResize", "CancelResize" -> {
+            String clusterIdentifier = requireParam(params, "ClusterIdentifier");
+            ResizeStatus resize = "DescribeResize".equals(action)
+                    ? service.describeResize(clusterIdentifier) : service.cancelResize(clusterIdentifier);
+            String xml = new XmlBuilder()
+                    .start(action + "Response", AwsNamespaces.REDSHIFT)
+                      .start(action + "Result")
+                        .raw(buildResizeProgressXml(resize))
+                      .end(action + "Result")
+                      .start("ResponseMetadata")
+                        .elem("RequestId", "test-req-id")
+                      .end("ResponseMetadata")
+                    .end(action + "Response")
+                    .build();
+            return Response.ok(xml).type(MediaType.APPLICATION_XML).build();
         }
         case "PauseCluster", "ResumeCluster" -> {
             String clusterIdentifier = requireParam(params, "ClusterIdentifier");
@@ -1304,6 +1370,7 @@ public class RedshiftQueryHandler {
             .start("Cluster")
             .elem("ClusterIdentifier", cluster.getClusterIdentifier())
             .elem("NodeType", cluster.getNodeType())
+            .elem("NumberOfNodes", String.valueOf(cluster.getNumberOfNodes()))
             .elem("MasterUsername", cluster.getMasterUsername())
             .elem("ClusterStatus", cluster.getClusterStatus())
             .elem("AutomatedSnapshotRetentionPeriod", String.valueOf(cluster.getAutomatedSnapshotRetentionPeriod()))
@@ -1366,6 +1433,13 @@ public class RedshiftQueryHandler {
                 .elem("SnapshotScheduleState", "ACTIVE");
         }
 
+        if (cluster.getLastResize() != null && "IN_PROGRESS".equals(cluster.getLastResize().getStatus())) {
+            builder.start("ResizeInfo")
+                .elem("ResizeType", cluster.getLastResize().getResizeType())
+                .elem("AllowCancelResize", String.valueOf(cluster.getLastResize().isAllowCancelResize()))
+                .end("ResizeInfo");
+        }
+
         if (cluster.getEndpoint() != null) {
             builder.start("Endpoint")
                 .elem("Address", cluster.getEndpoint().getAddress())
@@ -1374,6 +1448,28 @@ public class RedshiftQueryHandler {
         }
 
         return builder.end("Cluster").build();
+    }
+
+    private String buildResizeProgressXml(ResizeStatus resize) {
+        XmlBuilder builder = new XmlBuilder()
+            .elem("TargetNodeType", resize.getTargetNodeType())
+            .elem("TargetNumberOfNodes", String.valueOf(resize.getTargetNumberOfNodes()))
+            .elem("TargetClusterType", resize.getTargetClusterType())
+            .elem("Status", resize.getStatus())
+            .start("ImportTablesCompleted").end("ImportTablesCompleted")
+            .start("ImportTablesInProgress").end("ImportTablesInProgress")
+            .start("ImportTablesNotStarted").end("ImportTablesNotStarted")
+            .elem("AvgResizeRateInMegaBytesPerSecond", String.valueOf(resize.getAvgResizeRateInMegaBytesPerSecond()))
+            .elem("TotalResizeDataInMegaBytes", String.valueOf(resize.getTotalResizeDataInMegaBytes()))
+            .elem("ProgressInMegaBytes", String.valueOf(resize.getProgressInMegaBytes()))
+            .elem("ElapsedTimeInSeconds", String.valueOf(resize.getElapsedTimeInSeconds()))
+            .elem("EstimatedTimeToCompletionInSeconds", String.valueOf(resize.getEstimatedTimeToCompletionInSeconds()))
+            .elem("ResizeType", resize.getResizeType());
+        if (resize.getMessage() != null) {
+            builder.elem("Message", resize.getMessage());
+        }
+        builder.elem("DataTransferProgressPercent", String.valueOf(resize.getDataTransferProgressPercent()));
+        return builder.build();
     }
 
     // Terraform's AWS provider polls ClusterAvailabilityStatus during create and validates it on
@@ -1466,6 +1562,7 @@ public class RedshiftQueryHandler {
             .elem("SnapshotType", snapshot.getSnapshotType())
             .elem("ManualSnapshotRetentionPeriod", snapshot.getManualSnapshotRetentionPeriod().toString())
             .elem("Status", snapshot.getStatus())
+            .elem("NumberOfNodes", String.valueOf(snapshot.getNumberOfNodes()))
             .elem("Port", String.valueOf(snapshot.getPort()))
             .elem("MasterUsername", snapshot.getMasterUsername())
             .elem("SourceRegion", snapshot.getSourceRegion())
@@ -1754,6 +1851,67 @@ public class RedshiftQueryHandler {
                     .end("NetworkInterface");
         }
         return xml.end("NetworkInterfaces").end("VpcEndpoint").build();
+    }
+
+    private Response describeEndpointAuthorizationResponse(MultivaluedMap<String, String> params) {
+        boolean grantee = Boolean.TRUE.equals(booleanParam(params, "Grantee"));
+        PaginatedResult<EndpointAuthorization> page = endpointAccess.describeEndpointAuthorization(
+                params.getFirst("ClusterIdentifier"), params.getFirst("Account"), grantee,
+                intParam(params, "MaxRecords"), params.getFirst("Marker"));
+        XmlBuilder xml = new XmlBuilder()
+                .start("DescribeEndpointAuthorizationResponse")
+                  .start("DescribeEndpointAuthorizationResult")
+                    .start("EndpointAuthorizationList");
+        for (EndpointAuthorization authorization : page.items()) {
+            xml.start("member").raw(buildEndpointAuthorizationFields(authorization)).end("member");
+        }
+        xml.end("EndpointAuthorizationList");
+        if (page.nextToken() != null) {
+            xml.elem("Marker", page.nextToken());
+        }
+        String body = xml
+                  .end("DescribeEndpointAuthorizationResult")
+                  .start("ResponseMetadata")
+                    .elem("RequestId", "test-req-id")
+                  .end("ResponseMetadata")
+                .end("DescribeEndpointAuthorizationResponse")
+                .build();
+        return Response.ok(body).type(MediaType.APPLICATION_XML).build();
+    }
+
+    // AuthorizeEndpointAccess and RevokeEndpointAccess return EndpointAuthorization members directly in the Result.
+    private static Response endpointAuthorizationResponse(String operation, EndpointAuthorization authorization) {
+        String xml = new XmlBuilder()
+                .start(operation + "Response")
+                  .start(operation + "Result")
+                    .raw(buildEndpointAuthorizationFields(authorization))
+                  .end(operation + "Result")
+                  .start("ResponseMetadata")
+                    .elem("RequestId", "test-req-id")
+                  .end("ResponseMetadata")
+                .end(operation + "Response")
+                .build();
+        return Response.ok(xml).type(MediaType.APPLICATION_XML).build();
+    }
+
+    private static String buildEndpointAuthorizationFields(EndpointAuthorization authorization) {
+        XmlBuilder xml = new XmlBuilder()
+                .elem("Grantor", authorization.getGrantor())
+                .elem("Grantee", authorization.getGrantee())
+                .elem("ClusterIdentifier", authorization.getClusterIdentifier())
+                .elem("AuthorizeTime", DateTimeFormatter.ISO_INSTANT.format(authorization.getAuthorizeTime()));
+        if (authorization.getClusterStatus() != null) {
+            xml.elem("ClusterStatus", authorization.getClusterStatus());
+        }
+        xml.elem("Status", authorization.getStatus())
+                .elem("AllowedAllVPCs", String.valueOf(authorization.isAllowedAllVpcs()))
+                .start("AllowedVPCs");
+        for (String vpcId : authorization.getAllowedVpcs()) {
+            xml.elem("VpcIdentifier", vpcId);
+        }
+        return xml.end("AllowedVPCs")
+                .elem("EndpointCount", authorization.getEndpointCount())
+                .build();
     }
 
     private static Response emptyResponse(String operation) {
@@ -2147,8 +2305,9 @@ public class RedshiftQueryHandler {
 
     private static List<String> memberList(MultivaluedMap<String, String> params, String baseName) {
         String member = memberName(baseName);
-        // An explicitly blank TagValue is a filter for that exact value.
-        return "TagValues".equals(baseName)
+        // Blank TagValues filter for that literal value; blank VpcIds must reach validation instead of
+        // silently widening AuthorizeEndpointAccess to all VPCs or RevokeEndpointAccess to a full revoke.
+        return "TagValues".equals(baseName) || "VpcIds".equals(baseName)
                 ? AwsQueryLists.sentValues(params, baseName, member)
                 : AwsQueryLists.values(params, baseName, member);
     }
@@ -2160,6 +2319,7 @@ public class RedshiftQueryHandler {
     private static String memberName(String baseName) {
         return switch (baseName) {
             case "SubnetIds" -> "SubnetIdentifier";
+            case "VpcIds" -> "VpcIdentifier";
             case "VpcSecurityGroupIds" -> "VpcSecurityGroupId";
             case "IamRoles", "AddIamRoles", "RemoveIamRoles" -> "IamRoleArn";
             case "TagKeys" -> "TagKey";
